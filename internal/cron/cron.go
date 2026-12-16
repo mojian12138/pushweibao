@@ -164,7 +164,19 @@ func Parse(expr string) (*Schedule, error) {
 				if minutes%60 != 0 || minutes < 60 {
 					return nil, fmt.Errorf("@every 需为整小时：%s", rest)
 				}
-				expr = fmt.Sprintf("0 */%d * * *", minutes/60)
+				hours := minutes / 60
+				// A five-field cron hour step wraps every day, so */48
+				// would fire daily rather than every two days. Refuse
+				// durations that cannot be represented instead of silently
+				// running a different schedule.
+				if hours > 24 {
+					return nil, fmt.Errorf("@every 仅支持 1-24 小时的整小时：%s", rest)
+				}
+				if hours == 24 {
+					expr = "0 0 * * *"
+				} else {
+					expr = fmt.Sprintf("0 */%d * * *", hours)
+				}
 			} else {
 				return nil, fmt.Errorf("无法识别的表达式：%s", expr)
 			}
@@ -232,7 +244,11 @@ func (s *Schedule) Matches(t time.Time) bool {
 // schedule is found without scanning the year. The zone of from is kept.
 func (s *Schedule) Next(from time.Time) time.Time {
 	t := from.Truncate(time.Minute).Add(time.Minute)
-	limit := from.AddDate(5, 0, 0)
+	// The Gregorian calendar repeats every 400 years, so this bound covers
+	// every schedule that can ever match. A yearly leap-day rule can be
+	// eight years away around a skipped century (2096 -> 2104), which a
+	// shorter fixed window would miss.
+	limit := from.AddDate(400, 0, 0)
 	for t.Before(limit) {
 		if !s.month.has(int(t.Month())) {
 			// Jump to the first day of the next month.

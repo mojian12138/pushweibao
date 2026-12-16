@@ -1,0 +1,133 @@
+# 不变量清单与验证边界
+
+本文列出系统当前依赖的隐式不变量、代码中的落点以及守护它们的测试。这里的"验证"只包含三类：
+
+- **机器可检验**：普通单元/集成测试对明确输入的断言。
+- **属性/模糊测试**：有限次数的随机或变异输入搜索，没有发现反例不等于证明。
+- **书面论证**：根据实现结构说明为什么成立，供审查和后续改动用。
+
+项目没有接入 Lean、TLA+ 等证明助手，因此**不声称完成了形式化证明**。所有"不变量"均为规格说明 + 测试/fuzz 反例搜索 + 书面论证的组合，验证强度逐条标注。
+
+## 1. 金额与维保次数
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| M1 | 金额以分为单位的整数存入 `device_maintenance_costs.amount_cents`，不接受负数和超过两位小数的输入 | `centsOfAmount`、`validateMaintenanceCosts`、`insertMaintenanceCosts`（`internal/httpapi/data.go`） | 机器可检验：`TestCentsOfAmountProperty`、`TestDeviceMaintenanceCostsAndStandaloneProject`、`TestMaintenanceTotalIsExactSum`；数据库 `CHECK(amount_cents >= 0)` 兜底 |
+| M2 | `MaintenanceTotal` 由每条记录的整数分求和后再换成元，不直接累加浮点元数 | `maintenanceTotal` | 属性测试：`TestMaintenanceTotalIsExactSum` 随机 0..100 条记录，要求总分完全一致；书面论证：先 `centsOfAmount` 取整再累加 `int64` |
+| M3 | 保存设备时，维保次数的 `seq` 从 1 连续编号，备注去除首尾空白；最多 100 条 | `validateMaintenanceCosts`、`maxMaintenanceCosts` | 机器可检验：`TestMaintenanceTotalIsExactSum`（含超限与三位小数拒绝）、`TestDeviceMaintenanceCostsAndStandaloneProject` |
+| M4 | 导入金额列支持 `第N次维保金额/费用`，按序号排序；同序号列的顺序必须确定，不能依赖 map 遍历顺序 | `parseImportCosts`（`internal/httpapi/import.go`） | 机器可检验：`TestParseImportCostsAndAmountProperty`（重复调用 100 次比较顺序）；实现按 `(seq, name)` 排序 |
+| M5 | 导入金额拒绝 `NaN`、`Inf`、负数和非数字；空值视为未填写 | `parseImportAmount` | 机器可检验：`TestParseImportCostsAndAmountProperty`；书面论证：`strconv.ParseFloat` 后显式 `math.IsNaN/IsInf` 检查 |
+
+## 2. 日期与状态
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| D1 | 维保开始/结束日期只接受 `YYYY-MM-DD`、`YYYY/M/D`、`YYYY-M-D`、`YYYY/MM/DD`，解析结果不带时分秒，保存前规范为 `YYYY-MM-DD` | `parseFlexibleDate`、`validateDevice`（`internal/httpapi/data.go`） | 机器可检验：`TestParseFlexibleDateProperty`、`TestValidateDeviceProperty`（拒绝 2 月 30 日、13 月、时间戳等）；模糊测试：`FuzzParseFlexibleDate`（要求午夜、规范形可往返） |
+| D2 | 结束日期不得早于开始日期 | `validateDevice` | 机器可检验：`TestValidateDeviceProperty` |
+| D3 | 设备状态只允许 `active`/`renewed`/`retired`，空值默认为 `active` | `validateDevice`、`defaultStatus`；数据库 `CHECK` 约束 | 机器可检验：`TestValidateDeviceProperty`、迁移 006 的 `CHECK(status IN (...))` |
+| D4 | 设备必填字段为去除首尾空白后的厂商、型号、SN；备注与负责人/合同号/项目名也去除首尾空白 | `validateDevice` | 属性测试：`TestValidateDeviceProperty` |
+| D5 | JSON 中的 `project_id` 必须是 64 位整数或整数字符串；小数、指数形式、溢出和非数字一律拒绝，空串/null 视为 0 | `FlexID.UnmarshalJSON`（`internal/httpapi/data.go`） | 机器可检验：`TestFlexIDUnmarshalJSONProperty`；模糊测试：`FuzzFlexIDUnmarshalJSON`（可解码值编码后可往返） |
+
+## 3. 序列号与项目归属
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| P1 | `devices.project_id` 可空，删除项目时设备保留并将 `project_id` 置空（`ON DELETE SET NULL`） | `internal/db/migrations/006_device_costs_optional_project.sql` | 机器可检验：`TestDeletingAProjectKeepsItsDevices`、`TestMigration006KeepsDevicesAndReferences` |
+| P2 | 项目内 SN 唯一；单采设备（`project_id IS NULL`）之间 SN 唯一；不同项目可使用相同 SN | 迁移 006 的 `UNIQUE(project_id, serial_number)` 与部分唯一索引 `idx_devices_standalone_serial` | 机器可检验：`TestDeviceMaintenanceCostsAndStandaloneProject`、`TestMigration006KeepsDevicesAndReferences`（重复单采 SN 被拒）；测试未穷举所有项目组合，由 SQLite 约束保证 |
+| P3 | 设备表单通过 `project_name` 解析项目：空名且无项目资料 => 单采（`project_id=0`）；空名但带项目资料 => 拒绝；已有名称 => 复用并更新完整项目资料；新名称 => 创建项目 | `resolveDeviceProject`、`createDevice`/`updateDevice`（`internal/httpapi/data.go`） | 机器可检验：`TestDeviceMaintenanceCostsAndStandaloneProject`、`TestProjectDetailsTravelWithDevicesAndCanBeEdited`、`TestGetDeviceReturnsProject` |
+| P4 | 设备负责人/合同号与项目负责人/合同号分开保存；设备接口返回 `project_info` 时包含项目全部字段 | 数据模型与读写 SQL | 机器可检验：`TestProjectDetailsTravelWithDevicesAndCanBeEdited` |
+| P5 | 删除设备时级联删除其维保金额行；`notification_outbox` 对设备的引用在删除后置空而非删除消息 | 迁移 006 外键 | 机器可检验：`TestMigration006KeepsDevicesAndReferences` |
+| P6 | 导入时项目信息列只在 `项目` 非空时生效；空 `项目` 的设备不带项目 | `importDevices`（`internal/httpapi/import.go`） | 机器可检验：`TestDeviceImportCostsAndStandalone` |
+| P7 | 同一次导入中同名项目只创建一行，分行的非空项目字段按顺序合并，空字段不覆盖已填值 | `importProjectCache`、`mergeProjectInfo`、`flush` | 机器可检验：`TestImportMergesRepeatedProjectRows`；书面论证：缓存按名称和项目 id 合并，事务提交前统一写入 |
+| P8 | 项目按名称查找有索引 `idx_projects_name`，出站消息尝试记录按 `outbox_id` 有索引 `idx_attempts_outbox` | `internal/db/migrations/008_indexes.sql` | 机器可检验：`TestLookupIndexesExist` |
+
+## 4. 导入模板与表头
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| I1 | 模板表头中必需列带 `★` 装饰；`normalizeHeader` 去掉首尾空白与首尾的 `★☆*`，且幂等；列名内部的 `*` 保留 | `internal/importexport/xlsx.go` | 属性测试：`TestNormalizeHeaderProperty`、`TestReadXLSXHeaderDetectionAndTrimming`；模糊测试：`FuzzNormalizeHeader`（只搜索无反例，且第一次运行的过强断言已被修正为"首尾无标记 + 幂等"） |
+| I2 | 读取 XLSX 能在标题/说明等前置行之后找到表头行；模板默认带一条可导入的设备预设行和日期格式 | `ReadXLSX`、`WriteDeviceTemplate` | 机器可检验：`TestDeviceTemplateHasGuideSheetsAndStarredHeaders`、`TestDeviceTemplateComesWithPresetRow`、`TestReadXLSXLocatesPrefilledHeader` |
+| I3 | 厂商下拉预设由后端 `importexport.VendorOptions` 提供，首项为 `H3C`；Excel 列表验证不阻止手动输入 | `VendorOptions`、`device_template.go`、`deviceOptions` | 机器可检验：`TestDeviceOptionsStartWithH3C`、`TestDeviceTemplateVendorDropdownAllowsTypedValues` |
+| I4 | 任意字节流都必须被 `ReadXLSX` 安全拒绝或解析，不能 panic | `ReadXLSX` | 模糊测试：`FuzzReadXLSX`；书面论证：使用 excelize 读取并返回错误 |
+| I5 | 上传超过 32 MB 返回 413，非 Excel 文件返回 400 | `uploadedFile`、`failUpload` | 机器可检验：`TestImportRejectsBodyAboveConfiguredLimit` |
+
+## 5. 模板占位符与渲染
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| T1 | 任意已知占位符（`AllMarkers()`）都是 `KnownAnywhere`；`Validate` 恰好拒绝含未知占位符的模板；空模板合法（调用方回退默认值） | `internal/template/template.go` | 属性测试：`TestEveryKnownMarkerValidatesAndRenders`、`TestValidateMatchesKnownAnywhere`；机器可检验：`TestValidateAcceptsKnownMarkers`、`TestValidateAllowsAnEmptyTemplate`、`TestValidateRejectsUnknownMarkers`、`TestUnknownListsEachMarkerOnce` |
+| T2 | `RenderAny` 对当前设备/汇总数据填完所有已知占位符，不残留 `{{...}}`；未知占位符在渲染结果中保留可见 | `RenderAny`、`RenderContent` 等 | 机器可检验：`TestEveryKnownMarkerValidatesAndRenders`、`TestRenderAnyLeavesNoKnownMarkerBehind`、`TestRenderAnyFillsEveryKindOfMarker`、`TestRenderKeepsUnknownMarkersVisible` |
+| T3 | 策略绑定的模板可以来自其他类型；渲染路径按模板内容（`AsksForSummary`/`AsksForList`）选择汇总/列表/单设备，不按策略类型猜 | `AsksForSummary`、`AsksForList`、调度器与预览 | 机器可检验：`TestAsksForSummaryAndListEncoding`、`TestPreviewFillsEveryKindOfTemplate`、`TestPreviewFillsASummaryTemplateOnAMilestoneStrategy`、`TestStrategyListShowsAFilledSummary`、`TestCycleTriggerWithASummaryTemplateIsFilled`、`TestSummaryTemplateOnAMilestoneTriggerIsFilled` |
+| T4 | 所有内置预设（html/txt/markdown × milestone/monthly/cycle）标题、正文、明细项均可通过校验且渲染后无占位符残留 | `DefaultBodyFor` 等 | 机器可检验：`TestDefaultPresetsValidateAndRender`、`TestPresetsAreValidTemplates`、`TestPresetBodyHasNoMarkerLeft` |
+| T5 | 标题模板与明细项模板只接受各自的已知占位符并完整渲染；预览接口校验 `item` 模板 | `ValidateTitle`、`ValidateItem`、`preview.go` | 机器可检验：`TestTitleAndItemMarkersRenderCompletely`、`TestPreviewValidatesItemTemplate`、`TestTestPushRejectsMarkers` 系列 |
+| T6 | Markdown 渲染对文本做 HTML 转义，对代码块保留原文并转义；HTML 预览会去掉 `script/style/iframe/object/embed/link/meta` 成对及单个标签 | `RenderMarkdown`、`RenderAsHTML`、`stripDangerousTags`（`internal/template/markdown.go`） | 机器可检验：`TestRenderMarkdownEscapesTheText`、`TestRenderMarkdownKeepsTheCodeAsItIs`、`TestStripDangerousTagsRegression`、`TestRenderAsHTMLRemovesTheDangerousTags`；模糊测试：`FuzzMarkdownSafety`（对四种输出检查上述七类危险标签不残留） |
+| T7 | 策略编辑绑定模板后，列表查询与测试推送读取模板当前内容，不使用策略保存时的旧快照 | `listStrategies` 的 JOIN、测试推送查询、`Scan` 的 JOIN | 机器可检验：`TestStrategyListWithBoundTemplateDoesNotDeadlock`、`TestStrategyTestPushUsesTheEditedTemplate`、`TestStrategySendsTheEditedTemplate`、`TestStrategyListShowsTheRenderedMessage` |
+
+## 6. Cron 表达式
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| C1 | 接受 5 字段表达式（分 时 日 月 周）、`*`、单值、列表、范围、步长、英文月/周名、`@yearly/@annually/@monthly/@weekly/@daily/@midnight/@hourly`、`@every 1..24h` 整小时；拒绝 6 字段及非法范围 | `internal/cron/cron.go` | 机器可检验：`TestParseAcceptsTheCommonForms`、`TestParseRefusesTheBrokenForms`、`TestParseSingleValueWithStep`、`TestEveryMacroRange`；模糊测试：`FuzzParse` |
+| C2 | `@every 24h` 等价于每天 00:00，而不是 `*/24` 造成的每天生效；`@every >24h` 明确报错，不静默变成每天 | `Parse` | 机器可检验：`TestEveryMacroRange`（1..24 小时全部有效，25/48/0/90m 等拒绝） |
+| C3 | `Next(from)` 严格晚于 `from`，保留 `from` 的时区，返回时间必须 `Matches`；`Matches(t)` 为真时，`Next(t-1 分钟)` 必须等于 `t`（分钟粒度无更早匹配） | `Matches`、`Next` | 属性测试：`TestNextMatchesAndIsImmediateProperty`；对优化跳过逻辑与逐分钟扫描的比较：`TestNextAgreesWithMinuteByMinuteScan` |
+| C4 | 搜索上限按公历 400 年周期覆盖所有合法日程（含 2096 后 2104 的闰日）；永不匹配的日期（如 2 月 31 日）返回零值且不挂起 | `Next` | 机器可检验：`TestNextMatchesAndIsImmediateProperty`（2096→2104 闰日、2 月 31 日零值）、`TestEveryMacroRange`；书面论证：400 年周期覆盖闰年规则 |
+| C5 | 当"日"和"周"都受限时按 vixie cron 的 OR 语义，只有一天受限时按该字段 | `Matches`、`dayMatch` | 机器可检验：`TestMatches`、`TestNextAgreesWithMinuteByMinuteScan`；`FuzzParse` 对任意可解析表达式检查 `Next` 与 `Matches` 的一致性 |
+| C6 | 调度器周期执行不超过 1 分钟，并在挂钟分钟边界对齐，避免错过 `16:58` 等 cron 分钟 | `scanDelay`、`Scheduler.Run` | 机器可检验：`TestScanDelayAlignsToMinuteBoundary` |
+
+## 7. 调度、去重与提醒
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| S1 | 扫描入队使用唯一 `dedupe_key` 且 `ON CONFLICT(dedupe_key) DO NOTHING`：同一事件重复扫描或并发扫描不重复提醒，先写入的内容保留 | `outboxInsertSQL`、`Scan` | 机器可检验：`TestEnqueueDeduplicatesByKey`、`TestMilestoneWindowDoesNotRepeatOnTheSameDay`、`TestScanCatchesUpMilestonesOnceAndHonorsDeviceOverride` |
+| S2 | 一次扫描的全部出站消息与 `scheduler.last_scan_date` 在同一事务提交；渲染或查询失败时整批回滚（不再留下部分入队） | `Scan`（`internal/scheduler/scheduler.go`） | 机器可检验：全部扫描/调度测试在事务路径下通过；书面论证：先解析收件人与令牌（需要读库），再开启事务并只执行预编译 INSERT，最后提交 |
+| S3 | 同一扫描中单采设备不写 `device_id`（NULL），设备策略覆盖 `strategy_override` 只影响对应策略 | `Scan`、`applicableDevices`、`nullID` | 机器可检验：`TestScanQueuesMilestoneForStandaloneDevice`、`TestScanCatchesUpMilestonesOnceAndHonorsDeviceOverride`、`TestEnqueueDeduplicatesByKey` |
+| S4 | `remaining(end, today)` 返回公历日差：到期日减今天，正数表示未来、负数表示已过期，任意合法日期对满足反对称性 | `remaining`（`internal/scheduler/scheduler.go`） | 属性测试：`TestRemainingDaysProperty`（闰年边界）；模糊测试：`FuzzRemaining`（`remaining(a,b) == -remaining(b,a)`） |
+| S5 | 收件人令牌选择顺序：账号绑定令牌 > 策略令牌 > 全局令牌；群组令牌使用 topic，同一收件人去重 | `targets`、`recipients` | 机器可检验：`TestTargetsPrefersAccountToken`、`TestTargetsFallsBackToStrategyToken`、`TestTargetsUseTopicForGroupTokens`、`TestTargetsDeduplicateGroupRecipients` |
+| S6 | 每条出站消息保留入队时的格式；投递按格式发送，超时/重试上限与推送加通道校验生效，推送错误码写入尝试记录 | `Deliver`、`deliverOne`、`push` | 机器可检验：`TestDeliverUsesTheFormatOfTheQueuedMessage`、`TestEnqueueKeepsTheFormatOfTheStrategy`、`TestDeliverStopsAtTheRetryLimit`、`TestDeliverRecordsThePushPlusCode`、`TestDeliverUsesConfiguredGlobalToken` |
+
+## 8. 认证、CSRF、权限与设置
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| A1 | 会话 cookie 仅保存随机令牌，数据库只存其哈希（`auth.TokenHash`）；会话过期、用户停用或缺失时返回 401；cookie 带 HttpOnly 与 SameSite=Strict | `Server.session`、`login`、`auth` | 书面论证 + 机器可检验：`TestPasswordAndTokens`、`TestBackupRestoreKeepsTheCurrentAccount`；未对浏览器 cookie 安全属性做端到端测试 |
+| A2 | 所有非 GET/HEAD 请求（`/api/password` 除外）必须带与会话匹配的 `X-CSRF-Token`，否则 403；强制改密用户在改密前不能调用其他写接口 | `requireUser`（`internal/httpapi/server.go`） | 书面论证；集成测试通过 `login` 获取 csrf 并用于写请求，未覆盖每条路由的缺 token 反例 |
+| A3 | 除公开登录/静态资源外，所有 `/api/*` 需要登录；管理接口需要 `role == "admin"`，普通用户返回 403 | `Server` 路由表、`requireAdmin` | 机器可检验：`TestBackupRequiresAdmin`；其余路由由同一包装器保护（书面论证） |
+| A4 | 设置保存是原子的：任一字段无效时整次保存不写入任何字段；合法的 push 设置持久化并可读回 | `putSettings` | 机器可检验：`TestRejectedSettingsLeaveNothingSaved`、`TestSettingsExposePushDefaults`、`TestGlobalPushTokenSettingsAreMaskedAndUsed` |
+| A5 | 策略列表按排序值返回并拒绝非法重排列表；项目/设备变更写入系统日志 | `listStrategies`/`reorderStrategies`、`auditMutation` | 机器可检验：`TestStrategyReorderRejectsInvalidListsAndPersistsOrder`、`TestProjectMutationAppearsInSystemLog` |
+
+## 9. 备份与恢复
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| B1 | 导出备份是带 `meta.format` 与 `meta.version` 的 JSON；恢复只接受匹配格式且版本在支持范围内的文件，空数据/错误格式拒绝 | `writeBackup`、`parseBackup`（`internal/httpapi/backup.go`） | 机器可检验：`TestBackupRestoreRejectsAFileThatIsNotABackup`、`TestBackupRoundTripDeletesAndRestores`；模糊测试：`FuzzParseBackup`（仅接受正确格式、返回非 nil） |
+| B2 | 恢复是原子的：任何一行失败时整个恢复回滚，原数据不受影响 | `restoreBackup` | 机器可检验：`TestBackupRestoreIsAllOrNothing` |
+| B3 | `replace` 恢复完整还原数据（含维保金额与项目资料）；`merge` 只补缺失行，不覆盖现有行；旧版不含维保金额表的备份可恢复 | `restoreBackup` | 机器可检验：`TestBackupRoundTripDeletesAndRestores`、`TestBackupMergeKeepsExistingRows`、`TestBackupRoundTripKeepsMaintenanceCosts` |
+| B4 | 恢复不会锁死当前操作账号：当前登录用户的密码、管理员角色、会话保留 | `keepCurrentAccount` | 机器可检验：`TestBackupRestoreKeepsTheCurrentAccount` |
+| B5 | 备份下载按字节保存、禁用缓存，响应头 `Content-Disposition` 带 UTF-8 中文文件名，前端 `download()` 读取 `res.blob()` 与 `Content-Disposition` | `exportBackup`、`web/static/app.js` | 机器可检验：`TestDownloadReadsTheResponseBody`、`TestBackupAnswersWithADownloadName`、`TestBackupDownloadIsNotCached` |
+| B6 | 备份导出/恢复为管理员接口 | 路由 `requireAdmin` | 机器可检验：`TestBackupRequiresAdmin` |
+
+## 10. 数据库迁移与并发
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| DB1 | 迁移按文件名顺序执行且记录在 `schema_migrations`，重复打开不会重复执行；打开后 `foreign_keys=1` | `db.Open`、`migrate` | 机器可检验：`TestOpenMigratesAndSeedsStrategies`、`TestOpenUpgradesOnlyOnce` |
+| DB2 | 迁移 006 重建 `devices` 表时保留设备行、策略关联、出站消息关联，并保持外键级联/置空语义 | `006_device_costs_optional_project.sql`、`applyMigration` 的 `foreign-keys-off` 流程 | 机器可检验：`TestMigration006KeepsDevicesAndReferences` |
+| DB3 | SQLite 使用单连接（`MaxOpenConns(1)`）；任何持有未关闭 `rows` 或事务时不得再查询同一连接，否则会自锁 | `db.Open` 及各查询函数 | 有回归守护：`TestStrategyListWithBoundTemplateDoesNotDeadlock`；书面约定：列表查询先关闭 rows 再查金额；`Scan` 在事务前完成收件人查询，事务内只执行预编译写入 |
+| DB4 | 登录失败限流与首次启动配置/管理员初始化保持幂等或按预期限制 | `loginAllowed`、`cmd/maintenance-reminder` | 机器可检验：`TestPromptPasswordFailsAfterThreeAttempts`、`TestFirstRunWithoutCredentialsKeepsExistingAdmin`、`TestFirstRunWritesConfigAndSingleAdmin` |
+
+## 11. 静态资源与前端
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| W1 | 内嵌 `app.js` 必须与后端接口字段同步；新增设备弹窗使用 `psRes.data`，项目信息与厂商选项标记存在 | `internal/httpapi/static_test.go` | 机器可检验：`TestStaticAssetsServeTheCurrentBuild`（守卫 `psRes.data`、`device-options`、`project_mode` 等标记）、`TestEditorAssetsAreServed` |
+| W2 | 时间选择使用小时/分钟下拉并通过控件 `.value` 读取；`picked()` 使用全局正则替换所有选项 | `web/static/notifications.js` | 机器可检验：`TestScheduleControlsReadTheirValues` |
+| W3 | 编辑器提供所有内置占位符按钮；页面按依赖顺序加载全部脚本 | `web/index.html`、`web/static/editor.js` | 机器可检验：`TestEditorAssetsAreServed`、`TestEditorOffersTheBuiltinMarkers` |
+
+## 已知假设与验证边界
+
+1. **不是形式化证明**：属性测试只跑固定随机种子和有限次数；fuzz 只做短时反例搜索；都只能提高置信度，不能证明所有输入都满足不变量。
+2. **`stripDangerousTags` 不是完整 HTML 消毒器**：它只移除七类危险标签（成对和单个），不会移除事件属性（如 `onclick`）、`javascript:` URL 等。该行为由 `TestStripDangerousTagsRegression` 明确锁定；预览内容来自管理员编辑的模板与内部数据，不把该函数当作面向不可信公网的通用 HTML 清洗器。
+3. **cron 时区与夏令时**：`Next`/`Matches` 按传入时间的 Location 计算；对不存在/重复的本地时间依赖 Go `time.Date` 的规范化行为，未对全部 IANA 时区的 DST 跳变做穷举测试。
+4. **数据库约束是最终防线**：部分唯一性（项目内/单采 SN）、外键级联/置空、金额非负等依赖 SQLite schema；普通测试覆盖典型路径，未穷举所有并发事务交错。
+5. **性能基准是单机微基准**：`go test -bench` 受机器负载影响；文档中的数字只代表本机同一环境下的相对变化，不是服务等级承诺。
+6. **前端检查是静态标记检查**：`static_test.go` 只确认内嵌 JS 包含关键代码片段，不执行真实浏览器交互；未引入 Node/浏览器运行时测试。

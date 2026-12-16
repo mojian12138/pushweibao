@@ -1,0 +1,169 @@
+# 验证结果记录
+
+基线提交：`108b164 feat: 完善项目信息、厂商预设与导入模板项目字段`  
+验证日期：2026-12-16  
+环境：Go 1.24.6，Linux amd64，SQLite 纯 Go 驱动，`CGO_ENABLED=0`。  
+所有命令均在 `/home/kanbl/projects/pushweibao` 下执行，环境变量：
+
+```sh
+export PATH=/home/kanbl/tools/go/bin:$PATH
+export GOMODCACHE=/home/kanbl/tools/gomodcache
+export GOCACHE=/home/kanbl/tools/gocache
+export GOPROXY=https://goproxy.cn,direct
+export GOSUMDB=off
+```
+
+## 1. 本阶段改动与修复
+
+### 行为/健壮性修复
+
+1. **Cron `@every` 边界**（`internal/cron/cron.go`）
+   - 超过 24 小时的 `@every` 明确报错，不再被截断成 5 字段 `*/N` 而悄悄变成每天触发。
+   - `@every 24h` 映射为 `0 0 * * *`（每天 00:00）。
+   - `Next` 搜索上限由 5 年改为 400 年，覆盖公历 400 年周期和 2096→2104 的跳世纪闰日。
+2. **`FlexID` 严格解析**（`internal/httpapi/data.go`）
+   - 使用 `json.Decoder.UseNumber` + `strconv.ParseInt`，拒绝小数、指数、溢出和非数字，避免浮点截断后指向错误项目。
+3. **预览接口校验明细项模板**（`internal/httpapi/preview.go`）
+   - 三个预览入口对 `item` 模板调用 `ValidateItem`，未知占位符提前拒绝。
+4. **导入金额/排序**（`internal/httpapi/import.go`）
+   - `parseImportAmount` 拒绝 `NaN`/`Inf`。
+   - `parseImportCosts` 对同序号列按列名二次排序，消除 map 遍历顺序带来的不确定性。
+5. **表头归一化**（`internal/importexport/xlsx.go`）
+   - 写成属性测试时发现 `***厂商***` 尾部星号不会被去除；改为同时去除首尾空白与首尾 `★☆*`，保持幂等，列名内部 `*` 保留。
+6. **设备备注裁剪**（`internal/httpapi/data.go`）
+   - `validateDevice` 对 `Notes` 做 `TrimSpace`，与属性测试和其它文本字段保持一致。
+7. **导入项目缓存**（`internal/httpapi/import.go`）
+   - 同一导入中按项目名缓存 id 与合并后的资料，只在事务结束前 flush 一次，减少同项目多行重复查询/更新。
+8. **调度扫描单事务**（`internal/scheduler/scheduler.go`）
+   - 收件人/令牌解析仍在事务外完成（单连接 SQLite 不能在事务持有时再读库）；扫描产生的所有出站消息和 `scheduler.last_scan_date` 在同一事务提交，预编译一次 INSERT。
+9. **迁移 008 索引**（`internal/db/migrations/008_indexes.sql`）
+   - 新增 `idx_projects_name`、`idx_attempts_outbox`。
+10. **Markdown 危险标签正则预编译**（`internal/template/markdown.go`）
+    - 7 类标签的成对/单个正则改为包级预编译，避免每次 HTML 预览重复编译 14 个正则。
+11. **死代码清理**（`internal/scheduler/scheduler.go`）
+    - 删除未被引用的 `renderItem`、重复的 `DefaultItemTemplate` 常量（`httpapi` 中仍在使用的同名常量保留）以及悬空的 `renderMilestoneTitle` 注释，共 28 行。
+
+### 新增测试与文档
+
+- 新增/补充回归测试：`TestScheduleControlsReadTheirValues`、`TestScanDelayAlignsToMinuteBoundary`、`TestLookupIndexesExist`、`TestDeletingAProjectKeepsItsDevices`。
+- 新增 5 个基准文件，共 27 个 Benchmark（`bench_test.go` × 5 个包）。
+- 新增 8 个 `Fuzz*` 与对应属性测试：`property_test.go` × 5 个包，以及 `internal/httpapi/property_test.go` 中的属性测试组。
+- 新增 `docs/INVARIANTS.md`（不变量与验证边界）和本文件。
+
+## 2. 测试、静态检查与覆盖率
+
+### 最终命令结果
+
+```sh
+go test ./... -cover
+go vet ./...
+```
+
+- `go test ./... -cover`：全部包通过。
+- `go vet ./...`：无输出、退出码 0。
+- 测试函数数量：基线 178 个 `Test*`，当前 204 个 `Test*`（+26）；另有 8 个 `Fuzz*`、27 个 `Benchmark*`。
+- 未安装 `staticcheck`、`deadcode`、`golangci-lint`，未运行这些外部工具。
+
+### 覆盖率变化（语句覆盖率）
+
+| 包 | 基线 | 现在 | 变化 |
+| --- | ---: | ---: | ---: |
+| cmd/maintenance-reminder | 41.2% | 41.2% | — |
+| internal/auth | 83.3% | 83.3% | — |
+| internal/config | 74.1% | 74.1% | — |
+| internal/cron | 78.1% | 88.7% | +10.6 |
+| internal/db | 74.3% | 74.3% | — |
+| internal/httpapi | 61.9% | 63.7% | +1.8 |
+| internal/importexport | 89.7% | 90.1% | +0.4 |
+| internal/push | 63.7% | 63.7% | — |
+| internal/scheduler | 77.9% | 80.9% | +3.0 |
+| internal/template | 73.7% | 84.6% | +10.9 |
+| internal/systemlog | 0% | 0% | — |
+| web | 0% | 0% | — |
+
+说明：`db` 新增了索引与删除项目测试，但因 `db.Open`/迁移路径整体语句占比未变，四舍五入后覆盖率不变；`systemlog`、`web` 无 Go 测试或无可统计测试。
+
+## 3. 属性测试与 Fuzz 结果
+
+所有 fuzz 均为短时运行，只能说明该时间段内未发现反例，**不是证明**。
+
+| Fuzz 目标 | 包 | 运行时间 | 执行次数（末次统计） | 结果/说明 |
+| --- | --- | ---: | ---: | --- |
+| `FuzzParseFlexibleDate` | httpapi | 4s | 55,117 | PASS：解析成功必为零点、规范形可往返 |
+| `FuzzFlexIDUnmarshalJSON` | httpapi | 4s | 75,383 | PASS：可解码值编码后可往返 |
+| `FuzzParseBackup` | httpapi | 4s | 87,866 | PASS：只接受 `backupFormat` 且返回非 nil bundle |
+| `FuzzMarkdownSafety` | template | 4s | 236,144 | PASS：四种输出均不含七类危险标签 |
+| `FuzzParse` | cron | 4s | 769,432 | PASS：可解析表达式的 `Next(from)` 必晚于 `from` 且 `Matches` |
+| `FuzzReadXLSX` | importexport | 4s | 47,097 | PASS：任意字节无 panic |
+| `FuzzRemaining` | scheduler | 4s | 163,532 | PASS：对称输入结果互为相反数 |
+| `FuzzNormalizeHeader` | importexport | 首轮 <1s，修正后 4s | 474,449 | 首轮发现测试断言过强：列名内部 `*`（输入 `0*0`）并非模板装饰，不应删除；将断言改为"首尾无空白/标记且幂等"后复跑 PASS，生产语义未放宽 |
+
+合计执行约 190 万次变异输入，修正后的全部 fuzz 种子与语料均通过。
+
+额外属性测试（非 fuzz 部分）：
+
+- `TestCentsOfAmountProperty`：3,000 组随机金额 + 边界值，覆盖元↔分往返及 NaN/Inf/负数/三位小数拒绝。
+- `TestMaintenanceTotalIsExactSum`：200 轮随机 1..100 条金额，校验整数分求和及序号/备注规范化。
+- `TestParseFlexibleDateProperty`：500 个随机日期 × 4 种格式。
+- `TestFlexIDUnmarshalJSONProperty`：300+ 随机 64 位整数、数字与字符串两种编码。
+- `TestValidateDeviceProperty`：300 轮随机设备字段规范化 + 9 种非法输入拒绝。
+- `TestValidateMatchesKnownAnywhere`：8 个占位符两两组合 × 3 类型 × 标题/正文。
+- `TestNextMatchesAndIsImmediateProperty` / `TestNextAgreesWithMinuteByMinuteScan`：19 个 cron 表达式 × 多起点，`Next` 与逐分钟扫描一致。
+- `TestNormalizeHeaderProperty` / `TestReadXLSXHeaderDetectionAndTrimming`：列顺序随机打乱、表头带 `★`、前置标题行。
+- `TestRemainingDaysProperty`：500 组随机日期差及闰年边界。
+
+## 4. 性能基准（同机 `-benchtime 100ms -benchmem`）
+
+命令：
+
+```sh
+go test ./internal/template ./internal/cron ./internal/importexport ./internal/scheduler ./internal/httpapi \
+  -run '^$' -bench . -benchtime 100ms -benchmem
+```
+
+微基准受机器负载影响，单次时间存在 ±5% 左右波动；下表列出有明确变化预期的项目及主要未变化项。
+
+| Benchmark | 基线 | 现在 | 结论 |
+| --- | --- | --- | --- |
+| `BenchmarkImportDevices200`（httpapi） | 33.77 ms，16.80 MB，223,208 allocs | 33.39 ms，16.17 MB，203,028 allocs | 时间在噪声内；分配次数 **-9.0%**（-20,180），内存 -3.7%；项目缓存避免同项目重复查询/更新 |
+| `BenchmarkScanPerDevice500`（scheduler） | 35.96 ms，6.75 MB，101,746 allocs | 29.16 ms，7.11 MB，103,276 allocs | 时间 **-18.9%**（多次运行 28.0–29.8 ms）；内存 +0.36 MB、分配 +1.5%，换取扫描写入从逐条提交变为单事务 |
+| `BenchmarkRenderAsHTMLHTML500`（template） | 2.50 ms，765,272 B，748 allocs | 2.66 ms，688,722 B，42 allocs | 时间同量级；内存 -10.0%，分配 **-94.4%**（正则预编译） |
+| `BenchmarkRenderMarkdown500`（template） | 2.06 ms，1,274,443 B，56,728 allocs | 2.19 ms，1,275,664 B，56,728 allocs | 在噪声内，未变 |
+| `BenchmarkListDevices1000`（httpapi） | 8.32 ms，4.18 MB，91,597 allocs | 8.16 ms，3.92 MB，91,594 allocs | 在噪声内；列表 JSON 组装与分页成本仍是大头，未做结构改写 |
+| `BenchmarkBackupExport`（httpapi） | 8.76 ms，4.19 MB，106,947 allocs | 8.23 ms，4.19 MB，106,954 allocs | 在噪声内 |
+| `BenchmarkCreateDevice` / `BenchmarkUpdateDevice` | 2.11 ms / 1.97 ms | 2.14 ms / 1.94 ms | 在噪声内 |
+| `BenchmarkParse`（cron） | 935.9 ns，1,544 B，18 allocs | 943.9 ns，1,544 B，18 allocs | 在噪声内 |
+| `BenchmarkWriteDeviceTemplate` | 3.94 ms，16,124 allocs | 3.66 ms，16,128 allocs | 在噪声内 |
+| `BenchmarkScanWindow500` | 5.59 ms | 5.62 ms | 在噪声内 |
+
+未对 `BenchmarkListDevices1000` 和 `BenchmarkBackupExport` 做猜测性重写：基准显示收益主要不在已改路径，保留原实现避免破坏行为。
+
+## 5. 验证强度分类
+
+| 类别 | 内容 | 强度 |
+| --- | --- | --- |
+| 机器可检验测试 | 204 个 `Test*`，含历史修复回归、金额/日期/导入/模板/cron/调度/备份/认证边界 | 对已写用例是确定性检查；不覆盖未写输入 |
+| 属性测试 | 固定随机种子，有限轮数（如 3,000 组金额、500 组日期） | 随机采样，不能证明全称命题 |
+| Fuzz 测试 | 8 个目标，短时共约 190 万次执行 | 反例搜索；未出现崩溃或断言失败，不等于证明 |
+| 书面论证 | 事务边界、单连接 SQLite 约束、外键约束、400 年公历周期等 | 供审查的结构性说明，依赖实现假设 |
+| 未做部分 | Lean/TLA+ 形式化证明、真实浏览器端到端交互、全时区 DST 穷举、外部 `staticcheck/deadcode` | 明确不在本阶段验证范围内 |
+
+## 6. 复现步骤
+
+```sh
+cd /home/kanbl/projects/pushweibao
+export PATH=/home/kanbl/tools/go/bin:$PATH
+export GOMODCACHE=/home/kanbl/tools/gomodcache
+export GOCACHE=/home/kanbl/tools/gocache
+export GOPROXY=https://goproxy.cn,direct GOSUMDB=off
+
+go test ./... -cover
+go vet ./...
+
+# 单个 fuzz（示例，每个目标 4s）
+go test ./internal/cron -run '^$' -fuzz '^FuzzParse$' -fuzztime 4s
+
+# 微基准
+go test ./internal/template ./internal/cron ./internal/importexport ./internal/scheduler ./internal/httpapi \
+  -run '^$' -bench . -benchtime 100ms -benchmem
+```

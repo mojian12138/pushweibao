@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -161,7 +162,12 @@ func parseImportCosts(values map[string]string) ([]MaintenanceCost, error) {
 		}
 		entries = append(entries, entry{seq: seq, raw: raw, name: strings.TrimSpace(name)})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].seq != entries[j].seq {
+			return entries[i].seq < entries[j].seq
+		}
+		return entries[i].name < entries[j].name
+	})
 	costs := make([]MaintenanceCost, 0, len(entries))
 	for _, x := range entries {
 		amount, e := parseImportAmount(x.raw)
@@ -180,7 +186,7 @@ func parseImportAmount(raw string) (float64, error) {
 		return 0, nil
 	}
 	v, e := strconv.ParseFloat(s, 64)
-	if e != nil {
+	if e != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, fmt.Errorf("金额应为数字，例如 1200 或 1200.50")
 	}
 	if v < 0 {
@@ -224,39 +230,96 @@ func fillIfNotEmpty(dst *string, src string) {
 // returns 0 and the device is stored without a project. Non-empty project
 // details on the row fill a new project or update the matching fields of an
 // existing one without blanking fields another row set.
-func importProjectID(ctx context.Context, tx *sql.Tx, name string, info *ProjectInfo) (int64, error) {
+//
+// The import resolves many rows that belong to the same project. The cache
+// keeps each project id and its merged details for the whole import, so the
+// lookup and the update happen once per project instead of once per row.
+type importProjectCache struct {
+	ids   map[string]int64
+	infos map[int64]*ProjectInfo
+	dirty map[int64]bool
+}
+
+func newImportProjectCache() *importProjectCache {
+	return &importProjectCache{
+		ids:   map[string]int64{},
+		infos: map[int64]*ProjectInfo{},
+		dirty: map[int64]bool{},
+	}
+}
+
+func mergeProjectInfo(dst, src *ProjectInfo) {
+	if src == nil {
+		return
+	}
+	fillIfNotEmpty(&dst.Customer, src.Customer)
+	fillIfNotEmpty(&dst.Contact, src.Contact)
+	fillIfNotEmpty(&dst.CustomerPhone, src.CustomerPhone)
+	fillIfNotEmpty(&dst.Owner, src.Owner)
+	fillIfNotEmpty(&dst.ContractNo, src.ContractNo)
+	fillIfNotEmpty(&dst.PartnerType, src.PartnerType)
+	fillIfNotEmpty(&dst.PartnerCompany, src.PartnerCompany)
+	fillIfNotEmpty(&dst.PartnerContact, src.PartnerContact)
+	fillIfNotEmpty(&dst.PartnerPhone, src.PartnerPhone)
+	fillIfNotEmpty(&dst.Notes, src.Notes)
+}
+
+func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, info *ProjectInfo) (int64, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return 0, nil
 	}
+	if id, ok := c.ids[name]; ok {
+		if info != nil {
+			mergeProjectInfo(c.infos[id], info)
+			c.dirty[id] = true
+		}
+		return id, nil
+	}
 	var id int64
 	e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id)
 	if e == sql.ErrNoRows {
-		return insertProject(ctx, tx, name, info)
+		id, e = insertProject(ctx, tx, name, info)
+		if e != nil {
+			return 0, e
+		}
+		loaded, err := loadProjectInfo(ctx, tx, id)
+		if err != nil {
+			return 0, err
+		}
+		c.ids[name] = id
+		c.infos[id] = loaded
+		return id, nil
 	}
 	if e != nil {
 		return 0, e
 	}
+	loaded, e := loadProjectInfo(ctx, tx, id)
+	if e != nil {
+		return 0, e
+	}
+	c.ids[name] = id
+	c.infos[id] = loaded
 	if info != nil {
-		current, err := loadProjectInfo(ctx, tx, id)
-		if err != nil {
-			return 0, err
-		}
-		fillIfNotEmpty(&current.Customer, info.Customer)
-		fillIfNotEmpty(&current.Contact, info.Contact)
-		fillIfNotEmpty(&current.CustomerPhone, info.CustomerPhone)
-		fillIfNotEmpty(&current.Owner, info.Owner)
-		fillIfNotEmpty(&current.ContractNo, info.ContractNo)
-		fillIfNotEmpty(&current.PartnerType, info.PartnerType)
-		fillIfNotEmpty(&current.PartnerCompany, info.PartnerCompany)
-		fillIfNotEmpty(&current.PartnerContact, info.PartnerContact)
-		fillIfNotEmpty(&current.PartnerPhone, info.PartnerPhone)
-		fillIfNotEmpty(&current.Notes, info.Notes)
-		if err = saveProjectInfo(ctx, tx, id, current); err != nil {
-			return 0, err
-		}
+		mergeProjectInfo(loaded, info)
+		c.dirty[id] = true
 	}
 	return id, nil
+}
+
+// flush writes the project details merged across the rows of the import.
+func (c *importProjectCache) flush(ctx context.Context, tx *sql.Tx) error {
+	ids := make([]int64, 0, len(c.dirty))
+	for id := range c.dirty {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if e := saveProjectInfo(ctx, tx, id, c.infos[id]); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +341,7 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	result := importexport.Result{Errors: []importexport.RowError{}}
+	projectCache := newImportProjectCache()
 	for _, row := range rows {
 		v := row.Values
 		projectName := strings.TrimSpace(v["项目"])
@@ -301,7 +365,7 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		projectID, err := importProjectID(r.Context(), tx, projectName, projectInfo)
+		projectID, err := projectCache.id(r.Context(), tx, projectName, projectInfo)
 		if err != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "项目处理失败：" + err.Error()})
 			continue
@@ -321,6 +385,10 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		result.Imported++
+	}
+	if e = projectCache.flush(r.Context(), tx); e != nil {
+		errorResponse(w, e)
+		return
 	}
 	if e = tx.Commit(); e != nil {
 		errorResponse(w, e)

@@ -698,15 +698,24 @@ func deleteByID(w http.ResponseWriter, r *http.Request, s *Server, table, label 
 type FlexID int64
 
 func (f *FlexID) UnmarshalJSON(b []byte) error {
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.UseNumber()
 	var raw any
-	if err := json.Unmarshal(b, &raw); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
 	switch v := raw.(type) {
 	case nil:
 		*f = 0
-	case float64:
-		*f = FlexID(int64(v))
+	case json.Number:
+		// An id is a whole number. Rejecting a fractional or out-of-range
+		// value here keeps a bad request from silently pointing at a
+		// different project after the float is truncated.
+		parsed, err := strconv.ParseInt(v.String(), 10, 64)
+		if err != nil {
+			return fmt.Errorf("项目编号无效")
+		}
+		*f = FlexID(parsed)
 	case string:
 		v = strings.TrimSpace(v)
 		if v == "" {
@@ -728,6 +737,7 @@ func validateDevice(d *Device) error {
 	d.Vendor = strings.TrimSpace(d.Vendor)
 	d.Model = strings.TrimSpace(d.Model)
 	d.Serial = strings.TrimSpace(d.Serial)
+	d.Notes = strings.TrimSpace(d.Notes)
 	d.Owner = strings.TrimSpace(d.Owner)
 	d.ContractNo = strings.TrimSpace(d.ContractNo)
 	d.ProjectName = strings.TrimSpace(d.ProjectName)

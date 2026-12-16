@@ -253,18 +253,28 @@ func RenderAsHTML(format, text string) string {
 }
 
 // The tags that would run code or load a remote page. Each kind is matched
-// on its own, because the regexp engine has no back-references.
-var dangerousKinds = []string{"script", "style", "iframe", "object", "embed", "link", "meta"}
+// on its own, because the regexp engine has no back-references. The patterns
+// are compiled once: the preview renders a message every time the strategy
+// list or the editor is refreshed, and compiling fourteen expressions there
+// dominated the cost of a small preview.
+var dangerousTagPatterns = func() []struct{ pair, lonely *regexp.Regexp } {
+	kinds := []string{"script", "style", "iframe", "object", "embed", "link", "meta"}
+	patterns := make([]struct{ pair, lonely *regexp.Regexp }, 0, len(kinds))
+	for _, kind := range kinds {
+		patterns = append(patterns, struct{ pair, lonely *regexp.Regexp }{
+			pair:   regexp.MustCompile(`(?is)<\s*` + kind + `\b[^>]*>.*?<\s*/\s*` + kind + `\s*>`),
+			lonely: regexp.MustCompile(`(?i)<\s*/?\s*` + kind + `\b[^>]*>`),
+		})
+	}
+	return patterns
+}()
 
 // stripDangerousTags removes the tags that would run code or load a remote
 // page, so that a preview of a message cannot do anything but show text.
 func stripDangerousTags(text string) string {
-	for _, kind := range dangerousKinds {
-		// The pair of tags first, then a lonely opening tag.
-		pair := regexp.MustCompile(`(?is)<\s*` + kind + `\b[^>]*>.*?<\s*/\s*` + kind + `\s*>`)
-		text = pair.ReplaceAllString(text, "")
-		lonely := regexp.MustCompile(`(?i)<\s*/?\s*` + kind + `\b[^>]*>`)
-		text = lonely.ReplaceAllString(text, "")
+	for _, p := range dangerousTagPatterns {
+		text = p.pair.ReplaceAllString(text, "")
+		text = p.lonely.ReplaceAllString(text, "")
 	}
 	return text
 }

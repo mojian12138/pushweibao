@@ -130,13 +130,12 @@ func ReadXLSX(r io.Reader, required []string) ([]Row, error) {
 }
 
 // normalizeHeader maps a header cell to the plain column name. A template
-// marks its required columns with a star, so the star and surrounding spaces
+// marks its required columns with a star, so the stars and surrounding spaces
 // are dropped before matching against the column list.
 func normalizeHeader(v string) string {
 	v = strings.TrimSpace(v)
 	for {
-		trimmed := strings.TrimLeft(v, "★☆*")
-		trimmed = strings.TrimSpace(trimmed)
+		trimmed := strings.TrimSpace(strings.Trim(v, "★☆*"))
 		if trimmed == v {
 			break
 		}

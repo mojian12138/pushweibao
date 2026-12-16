@@ -135,6 +135,38 @@ func TestDownloadReadsTheResponseBody(t *testing.T) {
 	}
 }
 
+// TestScheduleControlsReadTheirValues guards the fixes that stopped a saved
+// trigger from falling back to 00:00: plain hour/minute selects instead of a
+// native time input, picked() replacing every option, and uiToCron reading a
+// control's .value rather than the element itself.
+func TestScheduleControlsReadTheirValues(t *testing.T) {
+	server, _ := newTestServer(t)
+	res, err := http.Get(server.URL + "/static/notifications.js")
+	if err != nil {
+		t.Fatalf("fetch notifications.js: %v", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read notifications.js: %v", err)
+	}
+	js := string(body)
+	for _, marker := range []string{
+		`name="daily_hour"`, `name="daily_min"`,
+		`name="weekly_hour"`, `name="weekly_min"`,
+		`name="monthly_hour"`, `name="monthly_min"`,
+		`value="(\d+)"`, `/g`,
+		`'value' in field`, `function formValue`,
+	} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("notifications.js is missing %q", marker)
+		}
+	}
+	if strings.Contains(js, `type="time"`) {
+		t.Error("notifications.js went back to a native time input")
+	}
+}
+
 // TestBackupAnswersWithADownloadName checks the header the page reads, so the
 // saved file keeps its date instead of a path fragment.
 func TestBackupAnswersWithADownloadName(t *testing.T) {

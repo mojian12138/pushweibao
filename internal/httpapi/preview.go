@@ -91,6 +91,12 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", e.Error())
 		return
 	}
+	if req.Item != "" {
+		if e := template.ValidateItem(req.Item); e != nil {
+			fail(w, 400, "VALIDATION", e.Error())
+			return
+		}
+	}
 
 	out := previewResponse{
 		Placeholders:      template.PlaceholdersFor(kind, false),
@@ -246,6 +252,12 @@ func (s *Server) previewDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", e.Error())
 		return
 	}
+	if req.Item != "" {
+		if e := template.ValidateItem(req.Item); e != nil {
+			fail(w, 400, "VALIDATION", e.Error())
+			return
+		}
+	}
 	out := previewResponse{
 		Placeholders:      template.PlaceholdersFor(template.KindMilestone, false),
 		TitlePlaceholders: template.PlaceholdersFor(template.KindMilestone, true),
@@ -283,6 +295,12 @@ func (s *Server) previewToken(w http.ResponseWriter, r *http.Request) {
 	if e := template.ValidateTitle(req.Title); e != nil {
 		fail(w, 400, "VALIDATION", e.Error())
 		return
+	}
+	if req.Item != "" {
+		if e := template.ValidateItem(req.Item); e != nil {
+			fail(w, 400, "VALIDATION", e.Error())
+			return
+		}
 	}
 	out := previewResponse{
 		Placeholders:      template.PlaceholdersFor(template.KindMilestone, false),

@@ -22,10 +22,6 @@ import (
 // DefaultTitle is the title used when a strategy has no title template.
 const DefaultTitle = "维保到期提醒"
 
-// DefaultItemTemplate is the layout of one line of the monthly summary used
-// when a strategy has no item template.
-const DefaultItemTemplate = "项目：{{project}} 客户：{{customer}} 型号：{{model}} SN：{{sn}} 到期：{{end}} 剩余：{{days}} 负责人：{{owner}}\n"
-
 // firstNonEmpty returns the first value that is not blank.
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
@@ -75,17 +71,22 @@ type strategy struct {
 	CronExpr string
 }
 
-func (s *Scheduler) Run(ctx context.Context) {
-	interval := time.Duration(s.Config.ReminderScanInterval)
+func scanDelay(now time.Time, interval time.Duration) time.Duration {
 	if interval <= 0 {
 		interval = time.Hour
 	}
-	// Cron expressions have minute precision. Check at least once a minute
-	// and align checks to wall-clock minute boundaries; a ticker started at
-	// process boot would drift and could miss a schedule such as 16:58.
 	if interval > time.Minute {
 		interval = time.Minute
 	}
+	untilBoundary := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
+	if untilBoundary < interval {
+		return untilBoundary
+	}
+	return interval
+}
+
+func (s *Scheduler) Run(ctx context.Context) {
+	interval := time.Duration(s.Config.ReminderScanInterval)
 	for {
 		if err := s.Scan(ctx); err != nil {
 			log.Printf("reminder scan: %v", err)
@@ -93,13 +94,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if err := s.Deliver(ctx); err != nil {
 			log.Printf("notification delivery: %v", err)
 		}
-		now := time.Now()
-		untilBoundary := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
-		delay := interval
-		if untilBoundary < delay {
-			delay = untilBoundary
-		}
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(scanDelay(time.Now(), interval))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -172,15 +167,37 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 		return err
 	}
 	rows.Close()
-	for _, x := range strategies {
+	// Resolve recipients and tokens before the insert transaction opens:
+	// those helpers read the database, and with a single SQLite connection
+	// they cannot run while the transaction holds it. Rendering and rule
+	// checks then run inside the transaction and every message of the scan
+	// is queued with one commit instead of one per message.
+	resolvedTargets := make([][]target, len(strategies))
+	for i, x := range strategies {
 		recipients, err := s.recipients(ctx, x.Recipients)
 		if err != nil {
 			return err
 		}
-		targets, err := s.targets(ctx, x.TokenID, recipients)
+		resolvedTargets[i], err = s.targets(ctx, x.TokenID, recipients)
 		if err != nil {
 			return err
 		}
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	outboxStmt, err := tx.PrepareContext(ctx, outboxInsertSQL)
+	if err != nil {
+		return err
+	}
+	defer outboxStmt.Close()
+	enqueue := func(key string, d device, strategyName, trigger string, tg target, title, msg, format string) error {
+		return enqueueExec(ctx, outboxStmt.ExecContext, key, d, strategyName, trigger, tg, title, msg, format)
+	}
+	for i, x := range strategies {
+		targets := resolvedTargets[i]
 		switch x.Type {
 		case "milestone":
 			var offsets []int
@@ -306,7 +323,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				title := renderTitleSummary(x.TitleTemplate, titleSummary)
 				for _, tg := range targets {
 					key := fmt.Sprintf("mw:%d:%s:%s", x.ID, fireKey, tg.Recipient)
-					if err := s.enqueue(ctx, key, device{ID: rep.ID}, x.Name, trigger, tg, title, msg, x.Format); err != nil {
+					if err := enqueue(key, device{ID: rep.ID}, x.Name, trigger, tg, title, msg, x.Format); err != nil {
 						return err
 					}
 				}
@@ -345,7 +362,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				title, msg := renderOne(x, month, h.d.asTemplateDevice(), h.days)
 				for _, tg := range targets {
 					key := fmt.Sprintf("m:%d:%d:%s:%d:%s", x.ID, h.d.ID, h.d.End, h.offset, tg.Recipient)
-					if err := s.enqueue(ctx, key, h.d, x.Name, fmt.Sprintf("%d 天", h.offset), tg, title, msg, x.Format); err != nil {
+					if err := enqueue(key, h.d, x.Name, fmt.Sprintf("%d 天", h.offset), tg, title, msg, x.Format); err != nil {
 						return err
 					}
 				}
@@ -366,7 +383,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				title, msg := renderOne(x, month, d.asTemplateDevice(), days)
 				for _, tg := range targets {
 					key := fmt.Sprintf("c:%d:%d:%s:%d:%s", x.ID, d.ID, d.End, bucket, tg.Recipient)
-					if e = s.enqueue(ctx, key, d, x.Name, fmt.Sprintf("周期第 %d 次", bucket+1), tg, title, msg, x.Format); e != nil {
+					if e = enqueue(key, d, x.Name, fmt.Sprintf("周期第 %d 次", bucket+1), tg, title, msg, x.Format); e != nil {
 						return e
 					}
 				}
@@ -444,14 +461,19 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				msg := template.RenderAny(x.Template, first.Device, first.Days, items, summary)
 				title := template.RenderTitleSummary(x.TitleTemplate, summary)
 				key := fmt.Sprintf("month:%d:%s:%s", x.ID, fireKey, tg.Recipient)
-				if err = s.enqueue(ctx, key, device{}, x.Name, "定时汇总", tg, title, msg, x.Format); err != nil {
+				if err = enqueue(key, device{}, x.Name, "定时汇总", tg, title, msg, x.Format); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('scheduler.last_scan_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, today)
-	return err
+	if err = outboxStmt.Close(); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('scheduler.last_scan_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, today); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Scheduler) devices(ctx context.Context) ([]device, error) {
@@ -549,13 +571,27 @@ func (s *Scheduler) globalToken(ctx context.Context) string {
 	}
 	return s.Config.PushPlusToken
 }
-func (s *Scheduler) enqueue(ctx context.Context, key string, d device, strategy, trigger string, tg target, title, msg, format string) error {
+
+// outboxInsert is the statement that queues one message. It is kept in one
+// place so that the scan can prepare it once for every message of the scan.
+const outboxInsertSQL = `INSERT INTO notification_outbox(dedupe_key,device_id,project_name,strategy_name,trigger_point,recipient,title,message,channel,token_id,token_name,channel_detail,format) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`
+
+type execArgs func(context.Context, ...any) (sql.Result, error)
+
+func enqueueExec(ctx context.Context, exec execArgs, key string, d device, strategy, trigger string, tg target, title, msg, format string) error {
 	channel := tg.Token.Channel
 	if channel == "" {
 		channel = "wechat"
 	}
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO notification_outbox(dedupe_key,device_id,project_name,strategy_name,trigger_point,recipient,title,message,channel,token_id,token_name,channel_detail,format) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`, key, nullID(d.ID), d.Project, strategy, trigger, tg.Recipient, title, msg, channel, nullID(tg.Token.ID), tg.Token.Name, tg.Topic, format)
+	_, err := exec(ctx, key, nullID(d.ID), d.Project, strategy, trigger, tg.Recipient, title, msg, channel, nullID(tg.Token.ID), tg.Token.Name, tg.Topic, format)
 	return err
+}
+
+func (s *Scheduler) enqueue(ctx context.Context, key string, d device, strategy, trigger string, tg target, title, msg, format string) error {
+	exec := func(ctx context.Context, args ...any) (sql.Result, error) {
+		return s.DB.ExecContext(ctx, outboxInsertSQL, args...)
+	}
+	return enqueueExec(ctx, exec, key, d, strategy, trigger, tg, title, msg, format)
 }
 func nullID(id int64) any {
 	if id == 0 {
@@ -640,26 +676,6 @@ func renderTitleSummary(t string, s template.Summary) string {
 	return template.RenderTitleSummary(t, s)
 }
 
-// renderItem lays out one line of the monthly summary. An empty item
-// template falls back to the built-in layout.
-func renderItem(t string, d device, days int) string {
-	if strings.TrimSpace(t) == "" {
-		t = DefaultItemTemplate
-	}
-	return template.RenderItem(t, template.Device{
-		Project:  d.Project,
-		Customer: d.Customer,
-		Contact:  d.Contact,
-		Vendor:   d.Vendor,
-		Model:    d.Model,
-		SN:       d.SN,
-		Start:    d.Start,
-		End:      d.End,
-		Notes:    d.Notes,
-		Owner:    d.Owner,
-	}, days)
-}
-
 // expiredCountOf counts the devices of a summary that already expired.
 func expiredCountOf(rows []template.SummaryRow) int {
 	n := 0
@@ -680,9 +696,6 @@ func absDays(n int) int {
 	return n
 }
 
-// renderMilestoneTitle renders the title of a milestone message. A title
-// may name the number of devices the message covers, so {{count}} is
-// filled with it; the other markers come from the representative device.
 func (s *Scheduler) Deliver(ctx context.Context) error {
 	rows, err := s.DB.QueryContext(ctx, `SELECT id,recipient,title,message,COALESCE(token_id,0),attempts,format,strategy_name,trigger_point,project_name,token_name,channel_detail FROM notification_outbox WHERE status IN ('pending','failed') AND next_attempt<=CURRENT_TIMESTAMP AND (attempts < ? OR last_error NOT LIKE '已达到重试上限%') ORDER BY id LIMIT 50`, retryLimitOf(s.pushDefaults(ctx)["retry_limit"]))
 	if err != nil {
