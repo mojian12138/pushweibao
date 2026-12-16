@@ -180,3 +180,25 @@ details.more-options label{display:block;margin-top:8px}
 .safety-list{margin-top:16px;padding-top:14px;border-top:1px solid #e8edef}
 .safety-list h3{font-size:14px;margin:0 0 4px}
 @media(max-width:900px){.backup-grid{grid-template-columns:1fr}.backup-counts{grid-template-columns:1fr}}
+
+/* The device page: the stats and the filters above the table, and the
+   maintenance amount rows of the edit dialog. */
+button.stat{cursor:pointer}
+.toolbar-spacer{flex:1 1 auto}
+.device-actions{align-items:center;margin-top:-4px}
+.device-actions .muted{font-size:13px}
+.device-modal{width:min(860px,100%)}
+.cost-section{border:1px solid #e3e8ea;border-radius:8px;padding:12px;background:#fbfcfc}
+.cost-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.cost-head b{display:block;margin-bottom:2px;color:#173c3d}
+.cost-head .muted{font-size:12px}
+.cost-rows{display:grid;gap:8px}
+.cost-row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;background:#fff;border:1px solid #e8edef;border-radius:6px;padding:8px 10px}
+.cost-seq{font-weight:600;color:#31464b;padding-bottom:9px;min-width:84px}
+.cost-amount{flex:1 1 180px;min-width:0}
+.cost-amount input{width:100%}
+.cost-row .cost-remove{height:36px}
+.cost-empty{padding:12px;border:1px dashed #cbd5d9;border-radius:6px;font-size:13px;color:#687980}
+.cost-total{text-align:right;margin-top:10px;color:#31464b}
+.cost-total strong{color:#187d78;font-size:16px}
+@media(max-width:800px){.cost-row{align-items:stretch}.cost-row .cost-remove{height:auto}}

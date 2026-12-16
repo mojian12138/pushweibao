@@ -126,6 +126,7 @@ const BACKUP_LABELS = {
   users: '账号',
   projects: '项目',
   devices: '设备',
+  device_maintenance_costs: '设备维保金额',
   strategies: '通知策略',
   device_strategies: '设备与策略关联',
   push_templates: '推送模板',

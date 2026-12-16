@@ -2,8 +2,10 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,22 +29,192 @@ type Project struct {
 	DeviceCount int    `json:"device_count,omitempty"`
 	NearestDue  string `json:"nearest_due,omitempty"`
 }
+
+// MaintenanceCost is one maintenance visit of a device: the first visit,
+// the second and so on, with the amount agreed for it. Seq is the order of
+// the visit; amount is stored in cents and returned as a two-decimal number.
+type MaintenanceCost struct {
+	Seq    int     `json:"seq"`
+	Amount float64 `json:"amount"`
+	Note   string  `json:"note,omitempty"`
+}
+
 type Device struct {
-	ID               int64  `json:"id"`
-	ProjectID        FlexID `json:"project_id"`
-	Project          string `json:"project,omitempty"`
-	Customer         string `json:"customer,omitempty"`
-	Vendor           string `json:"vendor"`
-	Model            string `json:"model"`
-	Serial           string `json:"serial_number"`
-	Start            string `json:"maintenance_start"`
-	End              string `json:"maintenance_end"`
-	Status           string `json:"status"`
-	Notes            string `json:"notes"`
-	Owner            string `json:"owner"`
-	ContractNo       string `json:"contract_no"`
-	StrategyOverride int    `json:"strategy_override"`
-	Remaining        int    `json:"remaining_days"`
+	ID        int64  `json:"id"`
+	ProjectID FlexID `json:"project_id"`
+	Project   string `json:"project,omitempty"`
+	// ProjectName is the form-friendly project field: a name creates or
+	// finds the project, and an empty name means the device is a single
+	// purchase with no project at all.
+	ProjectName      string            `json:"project_name,omitempty"`
+	Customer         string            `json:"customer,omitempty"`
+	Vendor           string            `json:"vendor"`
+	Model            string            `json:"model"`
+	Serial           string            `json:"serial_number"`
+	Start            string            `json:"maintenance_start"`
+	End              string            `json:"maintenance_end"`
+	Status           string            `json:"status"`
+	Notes            string            `json:"notes"`
+	Owner            string            `json:"owner"`
+	ContractNo       string            `json:"contract_no"`
+	StrategyOverride int               `json:"strategy_override"`
+	Remaining        int               `json:"remaining_days"`
+	MaintenanceCosts []MaintenanceCost `json:"maintenance_costs"`
+	MaintenanceTotal float64           `json:"maintenance_total"`
+}
+
+const maxMaintenanceCosts = 100
+
+// centsOfAmount turns a yuan amount into cents, refusing more precision
+// than money has so a typo cannot silently round a price.
+func centsOfAmount(v float64) (int64, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("金额无效")
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("金额不能为负数")
+	}
+	scaled := v * 100
+	cents := math.Round(scaled)
+	if math.Abs(scaled-cents) > 1e-4 {
+		return 0, fmt.Errorf("金额最多保留两位小数")
+	}
+	if cents > 1e11 {
+		return 0, fmt.Errorf("金额过大")
+	}
+	return int64(cents), nil
+}
+
+func maintenanceTotal(costs []MaintenanceCost) float64 {
+	var cents int64
+	for _, c := range costs {
+		if n, e := centsOfAmount(c.Amount); e == nil {
+			cents += n
+		}
+	}
+	return float64(cents) / 100
+}
+
+func validateMaintenanceCosts(costs []MaintenanceCost) error {
+	if len(costs) > maxMaintenanceCosts {
+		return fmt.Errorf("维保金额最多填写 %d 次", maxMaintenanceCosts)
+	}
+	for i := range costs {
+		costs[i].Seq = i + 1
+		costs[i].Note = strings.TrimSpace(costs[i].Note)
+		cents, e := centsOfAmount(costs[i].Amount)
+		if e != nil {
+			return fmt.Errorf("第 %d 次维保%s", i+1, e.Error())
+		}
+		costs[i].Amount = float64(cents) / 100
+	}
+	return nil
+}
+
+func insertMaintenanceCosts(ctx context.Context, tx *sql.Tx, deviceID int64, costs []MaintenanceCost) error {
+	for i, c := range costs {
+		cents := int64(math.Round(c.Amount * 100))
+		if _, e := tx.ExecContext(ctx, `INSERT INTO device_maintenance_costs(device_id,seq,amount_cents,note) VALUES(?,?,?,?)`, deviceID, i+1, cents, c.Note); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func (s *Server) loadMaintenanceCosts(ctx context.Context, ids []int64) (map[int64][]MaintenanceCost, error) {
+	out := map[int64][]MaintenanceCost{}
+	for start := 0; start < len(ids); start += 400 {
+		end := start + 400
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		marks := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			marks[i] = "?"
+			args[i] = id
+		}
+		rows, e := s.db.QueryContext(ctx, `SELECT device_id,seq,amount_cents,note FROM device_maintenance_costs WHERE device_id IN (`+strings.Join(marks, ",")+`) ORDER BY device_id,seq`, args...)
+		if e != nil {
+			return nil, e
+		}
+		for rows.Next() {
+			var id, cents int64
+			var seq int
+			var c MaintenanceCost
+			var note string
+			if e = rows.Scan(&id, &seq, &cents, &note); e != nil {
+				rows.Close()
+				return nil, e
+			}
+			c = MaintenanceCost{Seq: seq, Amount: float64(cents) / 100, Note: note}
+			out[id] = append(out[id], c)
+		}
+		if e = rows.Err(); e != nil {
+			rows.Close()
+			return nil, e
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+func fillMaintenanceCosts(d *Device, costs map[int64][]MaintenanceCost) {
+	list := costs[d.ID]
+	if list == nil {
+		list = []MaintenanceCost{}
+	}
+	d.MaintenanceCosts = list
+	d.MaintenanceTotal = maintenanceTotal(list)
+}
+
+func nullableProjectID(id FlexID) any {
+	if id <= 0 {
+		return nil
+	}
+	return int64(id)
+}
+
+// resolveDeviceProject turns either an existing project id or a project
+// name typed in the device form into the project the device belongs to.
+// A blank name leaves the device standalone, the way a single purchase has
+// no project.
+func resolveDeviceProject(ctx context.Context, tx *sql.Tx, d *Device) error {
+	if d.ProjectID > 0 {
+		var name string
+		e := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id=?`, int64(d.ProjectID)).Scan(&name)
+		if e == sql.ErrNoRows {
+			return fmt.Errorf("所属项目不存在")
+		}
+		if e != nil {
+			return e
+		}
+		d.Project = name
+		return nil
+	}
+	name := strings.TrimSpace(d.ProjectName)
+	if name == "" {
+		d.ProjectID = 0
+		d.Project = ""
+		return nil
+	}
+	var id int64
+	var existing string
+	e := tx.QueryRowContext(ctx, `SELECT id,name FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id, &existing)
+	if e == sql.ErrNoRows {
+		res, err := tx.ExecContext(ctx, `INSERT INTO projects(name) VALUES(?)`, name)
+		if err != nil {
+			return err
+		}
+		id, _ = res.LastInsertId()
+		existing = name
+	} else if e != nil {
+		return e
+	}
+	d.ProjectID = FlexID(id)
+	d.Project = existing
+	return nil
 }
 
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
@@ -115,11 +287,16 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	vendor := r.URL.Query().Get("vendor")
 	from, to := r.URL.Query().Get("from"), r.URL.Query().Get("to")
 	today := time.Now().In(mustLocation(s.timezone())).Format("2006-01-02")
-	query := `SELECT d.id,d.project_id,p.name,p.customer,d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override,CAST(julianday(d.maintenance_end)-julianday(?) AS INTEGER) FROM devices d JOIN projects p ON p.id=d.project_id WHERE 1=1`
+	query := `SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override,CAST(julianday(d.maintenance_end)-julianday(?) AS INTEGER) FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE 1=1`
 	args := []any{today}
 	if project != "" {
-		query += ` AND d.project_id=?`
-		args = append(args, project)
+		switch project {
+		case "none", "null", "0":
+			query += ` AND d.project_id IS NULL`
+		default:
+			query += ` AND d.project_id=?`
+			args = append(args, project)
+		}
 	}
 	if status != "" {
 		query += ` AND d.status=?`
@@ -152,9 +329,9 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		args = append(args, today)
 	}
 	if q != "" {
-		query += ` AND (d.vendor LIKE ? OR d.model LIKE ? OR d.serial_number LIKE ? OR p.name LIKE ? OR p.customer LIKE ?)`
+		query += ` AND (d.vendor LIKE ? OR d.model LIKE ? OR d.serial_number LIKE ? OR p.name LIKE ? OR p.customer LIKE ? OR d.owner LIKE ? OR d.contract_no LIKE ? OR d.notes LIKE ?)`
 		like := "%" + q + "%"
-		args = append(args, like, like, like, like, like)
+		args = append(args, like, like, like, like, like, like, like, like)
 	}
 	query += ` ORDER BY d.maintenance_end,d.id`
 	rows, err := s.db.QueryContext(r.Context(), query, args...)
@@ -162,40 +339,93 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, err)
 		return
 	}
-	defer rows.Close()
 	out := []Device{}
+	ids := []int64{}
 	for rows.Next() {
 		var d Device
 		if err = rows.Scan(&d.ID, (*int64)(&d.ProjectID), &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride, &d.Remaining); err != nil {
+			rows.Close()
 			errorResponse(w, err)
 			return
 		}
 		out = append(out, d)
+		ids = append(ids, d.ID)
 	}
 	if err = rows.Err(); err != nil {
+		rows.Close()
 		errorResponse(w, err)
 		return
 	}
+	// Close the rows before reading the amounts: the database has a single
+	// connection, so a second query while the rows are open would wait on
+	// itself.
+	rows.Close()
+	costs, err := s.loadMaintenanceCosts(r.Context(), ids)
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	for i := range out {
+		fillMaintenanceCosts(&out[i], costs)
+	}
 	ok(w, out)
 }
+
 func (s *Server) createDevice(w http.ResponseWriter, r *http.Request) {
 	var d Device
 	if decode(r, &d) != nil {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
 		return
 	}
-	if err := validateDevice(d); err != nil {
+	if err := validateDevice(&d); err != nil {
 		fail(w, 400, "VALIDATION", err.Error())
 		return
 	}
-	res, err := s.db.Exec(`INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,notes,owner,contract_no,strategy_override) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, d.ProjectID, d.Vendor, d.Model, d.Serial, d.Start, d.End, defaultStatus(d.Status), d.Notes, d.Owner, d.ContractNo, d.StrategyOverride)
+	tx, e := s.db.BeginTx(r.Context(), nil)
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	defer tx.Rollback()
+	if e = resolveDeviceProject(r.Context(), tx, &d); e != nil {
+		fail(w, 400, "VALIDATION", e.Error())
+		return
+	}
+	res, err := tx.ExecContext(r.Context(), `INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,notes,owner,contract_no,strategy_override) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, nullableProjectID(d.ProjectID), d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Notes, d.Owner, d.ContractNo, d.StrategyOverride)
 	if err != nil {
+		if isUniqueDeviceError(err) {
+			fail(w, 400, "VALIDATION", "SN 已存在：同一项目下或单采设备之间的 SN 不能重复")
+			return
+		}
 		errorResponse(w, err)
 		return
 	}
 	d.ID, _ = res.LastInsertId()
-	s.auditMutation(r, systemlog.CategoryData, "device_created", "device", d.ID, fmt.Sprintf("项目ID=%d 厂商=%s 型号=%s SN=%s 到期=%s 状态=%s", d.ProjectID, d.Vendor, d.Model, d.Serial, d.End, defaultStatus(d.Status)))
+	if err = insertMaintenanceCosts(r.Context(), tx, d.ID, d.MaintenanceCosts); err != nil {
+		errorResponse(w, err)
+		return
+	}
+	if e = tx.Commit(); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	fillMaintenanceCosts(&d, map[int64][]MaintenanceCost{d.ID: d.MaintenanceCosts})
+	s.auditMutation(r, systemlog.CategoryData, "device_created", "device", d.ID, fmt.Sprintf("项目=%s 厂商=%s 型号=%s SN=%s 到期=%s 状态=%s 维保次数=%d 维保总额=%.2f", projectLogName(d.Project), d.Vendor, d.Model, d.Serial, d.End, d.Status, len(d.MaintenanceCosts), d.MaintenanceTotal))
 	writeJSON(w, 201, envelope{OK: true, Data: d})
+}
+
+func isUniqueDeviceError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") && strings.Contains(msg, "serial_number")
+}
+
+// projectLogName names a standalone device in the log without showing an
+// empty project.
+func projectLogName(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return "单采"
+	}
+	return name
 }
 
 // getDevice returns one device with its project, so that the test push can
@@ -207,14 +437,18 @@ func (s *Server) getDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var d Device
-	var projectID int64
-	e = s.db.QueryRow(`SELECT d.id,d.project_id,p.name,p.customer,d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override FROM devices d JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&d.ID, &projectID, &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride)
+	e = s.db.QueryRow(`SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&d.ID, (*int64)(&d.ProjectID), &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "设备不存在")
 		return
 	}
-	d.ProjectID = FlexID(projectID)
 	d.Remaining = s.daysUntil(d.End)
+	costs, e := s.loadMaintenanceCosts(r.Context(), []int64{id})
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	fillMaintenanceCosts(&d, costs)
 	ok(w, d)
 }
 
@@ -225,12 +459,41 @@ func (s *Server) updateDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "设备数据无效")
 		return
 	}
-	if err := validateDevice(d); err != nil {
+	// A request that does not mention the maintenance amounts (a status
+	// change from an older page or a script) keeps the amounts already
+	// stored. An explicit empty list clears them.
+	if d.MaintenanceCosts == nil {
+		existing, loadErr := s.loadMaintenanceCosts(r.Context(), []int64{id})
+		if loadErr != nil {
+			errorResponse(w, loadErr)
+			return
+		}
+		if list := existing[id]; list != nil {
+			d.MaintenanceCosts = list
+		} else {
+			d.MaintenanceCosts = []MaintenanceCost{}
+		}
+	}
+	if err := validateDevice(&d); err != nil {
 		fail(w, 400, "VALIDATION", err.Error())
 		return
 	}
-	res, err := s.db.Exec(`UPDATE devices SET project_id=?,vendor=?,model=?,serial_number=?,maintenance_start=?,maintenance_end=?,status=?,notes=?,owner=?,contract_no=?,strategy_override=? WHERE id=?`, d.ProjectID, d.Vendor, d.Model, d.Serial, d.Start, d.End, defaultStatus(d.Status), d.Notes, d.Owner, d.ContractNo, d.StrategyOverride, id)
+	tx, e := s.db.BeginTx(r.Context(), nil)
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	defer tx.Rollback()
+	if e = resolveDeviceProject(r.Context(), tx, &d); e != nil {
+		fail(w, 400, "VALIDATION", e.Error())
+		return
+	}
+	res, err := tx.ExecContext(r.Context(), `UPDATE devices SET project_id=?,vendor=?,model=?,serial_number=?,maintenance_start=?,maintenance_end=?,status=?,notes=?,owner=?,contract_no=?,strategy_override=? WHERE id=?`, nullableProjectID(d.ProjectID), d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Notes, d.Owner, d.ContractNo, d.StrategyOverride, id)
 	if err != nil {
+		if isUniqueDeviceError(err) {
+			fail(w, 400, "VALIDATION", "SN 已存在：同一项目下或单采设备之间的 SN 不能重复")
+			return
+		}
 		errorResponse(w, err)
 		return
 	}
@@ -239,8 +502,21 @@ func (s *Server) updateDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "NOT_FOUND", "设备不存在")
 		return
 	}
+	if _, e = tx.ExecContext(r.Context(), `DELETE FROM device_maintenance_costs WHERE device_id=?`, id); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	if e = insertMaintenanceCosts(r.Context(), tx, id, d.MaintenanceCosts); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	if e = tx.Commit(); e != nil {
+		errorResponse(w, e)
+		return
+	}
 	d.ID = id
-	s.auditMutation(r, systemlog.CategoryData, "device_updated", "device", id, fmt.Sprintf("项目ID=%d 厂商=%s 型号=%s SN=%s 到期=%s 状态=%s 策略覆盖=%d", d.ProjectID, d.Vendor, d.Model, d.Serial, d.End, defaultStatus(d.Status), d.StrategyOverride))
+	fillMaintenanceCosts(&d, map[int64][]MaintenanceCost{id: d.MaintenanceCosts})
+	s.auditMutation(r, systemlog.CategoryData, "device_updated", "device", id, fmt.Sprintf("项目=%s 厂商=%s 型号=%s SN=%s 到期=%s 状态=%s 策略覆盖=%d 维保次数=%d 维保总额=%.2f", projectLogName(d.Project), d.Vendor, d.Model, d.Serial, d.End, d.Status, d.StrategyOverride, len(d.MaintenanceCosts), d.MaintenanceTotal))
 	ok(w, d)
 }
 func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
@@ -282,10 +558,17 @@ func (f *FlexID) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	switch v := raw.(type) {
+	case nil:
+		*f = 0
 	case float64:
 		*f = FlexID(int64(v))
 	case string:
-		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		v = strings.TrimSpace(v)
+		if v == "" {
+			*f = 0
+			return nil
+		}
+		parsed, err := strconv.ParseInt(v, 10, 64)
 		if err != nil {
 			return fmt.Errorf("项目编号无效")
 		}
@@ -296,9 +579,18 @@ func (f *FlexID) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func validateDevice(d Device) error {
-	if d.ProjectID <= 0 || strings.TrimSpace(d.Vendor) == "" || strings.TrimSpace(d.Model) == "" || strings.TrimSpace(d.Serial) == "" {
-		return fmt.Errorf("项目、厂商、型号和 SN 必填")
+func validateDevice(d *Device) error {
+	d.Vendor = strings.TrimSpace(d.Vendor)
+	d.Model = strings.TrimSpace(d.Model)
+	d.Serial = strings.TrimSpace(d.Serial)
+	d.Owner = strings.TrimSpace(d.Owner)
+	d.ContractNo = strings.TrimSpace(d.ContractNo)
+	d.ProjectName = strings.TrimSpace(d.ProjectName)
+	if d.ProjectID < 0 {
+		return fmt.Errorf("项目编号无效")
+	}
+	if d.Vendor == "" || d.Model == "" || d.Serial == "" {
+		return fmt.Errorf("厂商、型号和 SN 必填")
 	}
 	a, e := parseFlexibleDate(d.Start)
 	if e != nil {
@@ -309,9 +601,14 @@ func validateDevice(d Device) error {
 		return fmt.Errorf("维保结束日期无效")
 	}
 	d.Start, d.End = a.Format("2006-01-02"), b.Format("2006-01-02")
-	if d.Status != "" && d.Status != "active" && d.Status != "renewed" && d.Status != "retired" {
+	d.Status = defaultStatus(strings.TrimSpace(d.Status))
+	if d.Status != "active" && d.Status != "renewed" && d.Status != "retired" {
 		return fmt.Errorf("设备状态无效")
 	}
+	if e = validateMaintenanceCosts(d.MaintenanceCosts); e != nil {
+		return e
+	}
+	d.MaintenanceTotal = maintenanceTotal(d.MaintenanceCosts)
 	return nil
 }
 

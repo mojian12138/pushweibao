@@ -22,7 +22,7 @@ type Result struct {
 	Errors   []RowError `json:"errors"`
 }
 
-var DeviceColumns = []string{"项目", "厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "合同号", "备注"}
+var DeviceColumns = []string{"项目", "厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "合同号", "备注", "第1次维保金额", "第2次维保金额", "第3次维保金额"}
 var ProjectColumns = []string{"项目名", "客户", "联系人", "合同号", "备注"}
 
 func ReadXLSX(r io.Reader, required []string) ([]Row, error) {
@@ -75,7 +75,10 @@ func ReadXLSX(r io.Reader, required []string) ([]Row, error) {
 		}
 		found := map[string]int{}
 		for col, v := range record {
-			found[strings.TrimSpace(v)] = col
+			name := normalizeHeader(v)
+			if name != "" {
+				found[name] = col
+			}
 		}
 		missing := false
 		for _, name := range required {
@@ -113,6 +116,22 @@ func ReadXLSX(r io.Reader, required []string) ([]Row, error) {
 		out = append(out, Row{Number: i + headerRow + 2, Values: values})
 	}
 	return out, nil
+}
+
+// normalizeHeader maps a header cell to the plain column name. A template
+// marks its required columns with a star, so the star and surrounding spaces
+// are dropped before matching against the column list.
+func normalizeHeader(v string) string {
+	v = strings.TrimSpace(v)
+	for {
+		trimmed := strings.TrimLeft(v, "★☆*")
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == v {
+			break
+		}
+		v = trimmed
+	}
+	return v
 }
 
 func WriteTemplate(w io.Writer, columns []string) error {

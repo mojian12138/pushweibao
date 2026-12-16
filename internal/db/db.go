@@ -90,27 +90,54 @@ func migrate(database *sql.DB) error {
 		if err != nil {
 			return err
 		}
-		tx, err := database.Begin()
+		// Rebuilding a table that other tables point at needs foreign keys
+		// off while the migration runs, otherwise dropping the old table
+		// would cascade into the rows that point at it. SQLite only lets
+		// the pragma change outside a transaction, so the migration marks
+		// itself and the pragma is switched around the transaction.
+		needsFKOff := strings.Contains(string(content), "-- migrate:foreign-keys-off")
+		if needsFKOff {
+			if _, err = database.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+				return err
+			}
+		}
+		err = applyMigration(database, name, string(content))
+		if needsFKOff {
+			if _, e := database.Exec(`PRAGMA foreign_keys=ON`); e != nil && err == nil {
+				err = fmt.Errorf("re-enable foreign keys after %s: %w", name, e)
+			}
+		}
 		if err != nil {
 			return err
 		}
-		for i, statement := range splitSQLStatements(string(content)) {
-			statement = strings.TrimSpace(statement)
-			if statement == "" {
-				continue
-			}
-			if _, err = tx.Exec(statement); err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("migration %s statement %d: %w", name, i+1, err)
-			}
+	}
+	return nil
+}
+
+// applyMigration runs one migration and records it in schema_migrations in
+// the same transaction, so a failed file leaves neither half-applied schema
+// nor a row claiming it ran.
+func applyMigration(database *sql.DB, name, content string) error {
+	tx, err := database.Begin()
+	if err != nil {
+		return err
+	}
+	for i, statement := range splitSQLStatements(content) {
+		statement = strings.TrimSpace(statement)
+		if statement == "" {
+			continue
 		}
-		if _, err = tx.Exec(`INSERT INTO schema_migrations(name) VALUES(?)`, filepath.Base(name)); err != nil {
+		if _, err = tx.Exec(statement); err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("record migration %s: %w", name, err)
+			return fmt.Errorf("migration %s statement %d: %w", name, i+1, err)
 		}
-		if err = tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", name, err)
-		}
+	}
+	if _, err = tx.Exec(`INSERT INTO schema_migrations(name) VALUES(?)`, filepath.Base(name)); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("record migration %s: %w", name, err)
+	}
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration %s: %w", name, err)
 	}
 	return nil
 }

@@ -321,8 +321,8 @@ func (s *Server) previewToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) loadPreviewDevice(r *http.Request, id int64) (template.Device, int, int64, error) {
 	d := template.Device{}
 	var end string
-	query := `SELECT d.id,p.name,p.customer,COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),p.owner)
-		FROM devices d JOIN projects p ON p.id=d.project_id`
+	query := `SELECT d.id,COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),COALESCE(p.owner,''))
+		FROM devices d LEFT JOIN projects p ON p.id=d.project_id`
 	var args []any
 	if id > 0 {
 		query += ` WHERE d.id=?`
@@ -357,8 +357,8 @@ func (s *Server) buildMilestoneWindow(format string, deviceID int64, windowDays 
 			}
 		}
 	}
-	rows, e := s.db.Query(`SELECT d.id,p.name,p.customer,COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),p.owner)
-		FROM devices d JOIN projects p ON p.id=d.project_id WHERE d.status='active' ORDER BY d.maintenance_end LIMIT 500`)
+	rows, e := s.db.Query(`SELECT d.id,COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),COALESCE(p.owner,''))
+		FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.status='active' ORDER BY d.maintenance_end LIMIT 500`)
 	if e != nil {
 		return "", template.Device{}, 0, 0, nil
 	}
@@ -415,8 +415,8 @@ func (s *Server) buildPreviewSummary(r *http.Request, itemTemplate, format strin
 		itemTemplate = DefaultItemTemplate
 	}
 	out := template.Summary{Month: s.currentMonth()}
-	rows, e := s.db.Query(`SELECT p.name,p.customer,COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),p.owner)
-		FROM devices d JOIN projects p ON p.id=d.project_id
+	rows, e := s.db.Query(`SELECT COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),COALESCE(p.owner,''))
+		FROM devices d LEFT JOIN projects p ON p.id=d.project_id
 		WHERE d.status='active' AND (d.maintenance_end<date(?) OR d.maintenance_end<=date(?, '+' || ? || ' day'))
 		ORDER BY d.maintenance_end LIMIT 50`, s.today(), s.today(), horizon)
 	if e != nil {

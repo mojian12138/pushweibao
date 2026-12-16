@@ -44,6 +44,7 @@ var backupTables = []string{
 	"users",
 	"projects",
 	"devices",
+	"device_maintenance_costs",
 	"strategies",
 	"device_strategies",
 	"push_templates",
@@ -53,14 +54,15 @@ var backupTables = []string{
 // backupLabels names the tables for the person reading the result, so the
 // page never shows a table name.
 var backupLabels = map[string]string{
-	"push_tokens":       "推送令牌",
-	"users":             "账号",
-	"projects":          "项目",
-	"devices":           "设备",
-	"strategies":        "通知策略",
-	"device_strategies": "设备与策略关联",
-	"push_templates":    "推送模板",
-	"settings":          "系统设置",
+	"push_tokens":              "推送令牌",
+	"users":                    "账号",
+	"projects":                 "项目",
+	"devices":                  "设备",
+	"device_maintenance_costs": "设备维保金额",
+	"strategies":               "通知策略",
+	"device_strategies":        "设备与策略关联",
+	"push_templates":           "推送模板",
+	"settings":                 "系统设置",
 }
 
 // backupMeta describes the file, so that a restore can tell where it came

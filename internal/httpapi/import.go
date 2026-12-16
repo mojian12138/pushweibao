@@ -2,12 +2,15 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -39,7 +42,7 @@ func failUpload(w http.ResponseWriter, err error) {
 func (s *Server) deviceTemplate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", "attachment; filename=devices-template.xlsx")
-	if e := importexport.WriteTemplate(w, importexport.DeviceColumns); e != nil {
+	if e := importexport.WriteDeviceTemplate(w); e != nil {
 		errorResponse(w, e)
 	}
 }
@@ -116,6 +119,92 @@ func (s *Server) importProjects(w http.ResponseWriter, r *http.Request) {
 	s.log().Record(systemlog.Entry{Level: systemlog.LevelInfo, Category: systemlog.CategoryData, Action: "projects_imported", Message: fmt.Sprintf("项目导入完成：成功 %d 条，失败 %d 条", result.Imported, len(result.Errors)), Detail: importErrorSummary(result.Errors), Actor: currentUser(r).Username, IP: clientIP(r.Context())})
 	ok(w, result)
 }
+func importStatus(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "active", nil
+	}
+	status, ok := map[string]string{"维保中": "active", "已续保": "renewed", "已下架": "retired"}[raw]
+	if !ok {
+		return "", fmt.Errorf("状态只能填写 维保中、已续保、已下架 或留空")
+	}
+	return status, nil
+}
+
+var importCostHeaderPattern = regexp.MustCompile(`^第\s*(\d+)\s*次维保(?:金额|费用)$`)
+
+// parseImportCosts reads the optional maintenance amount columns of a
+// spreadsheet: 第1次维保金额, 第2次维保金额 and any further numbered columns.
+func parseImportCosts(values map[string]string) ([]MaintenanceCost, error) {
+	type entry struct {
+		seq  int
+		raw  string
+		name string
+	}
+	entries := []entry{}
+	for name, raw := range values {
+		m := importCostHeaderPattern.FindStringSubmatch(strings.TrimSpace(name))
+		if m == nil || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		seq, e := strconv.Atoi(m[1])
+		if e != nil || seq <= 0 {
+			return nil, fmt.Errorf("维保金额列名无效：%s", name)
+		}
+		entries = append(entries, entry{seq: seq, raw: raw, name: strings.TrimSpace(name)})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
+	costs := make([]MaintenanceCost, 0, len(entries))
+	for _, x := range entries {
+		amount, e := parseImportAmount(x.raw)
+		if e != nil {
+			return nil, fmt.Errorf("%s 无效：%s", x.name, e.Error())
+		}
+		costs = append(costs, MaintenanceCost{Seq: x.seq, Amount: amount})
+	}
+	return costs, nil
+}
+
+func parseImportAmount(raw string) (float64, error) {
+	s := strings.TrimSpace(raw)
+	s = strings.NewReplacer("¥", "", "￥", "", ",", "", "，", "", "元", "", " ", "").Replace(s)
+	if s == "" {
+		return 0, nil
+	}
+	v, e := strconv.ParseFloat(s, 64)
+	if e != nil {
+		return 0, fmt.Errorf("金额应为数字，例如 1200 或 1200.50")
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("金额不能为负数")
+	}
+	return v, nil
+}
+
+// importProjectID finds the project named in the 项目 column, creating it
+// when the name is new. A blank name is a standalone device, so the query
+// returns 0 and the device is stored without a project.
+func importProjectID(ctx context.Context, tx *sql.Tx, name string) (int64, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, nil
+	}
+	var id int64
+	e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id)
+	if e == nil {
+		return id, nil
+	}
+	if e != sql.ErrNoRows {
+		return 0, e
+	}
+	res, e := tx.ExecContext(ctx, `INSERT INTO projects(name) VALUES(?)`, name)
+	if e != nil {
+		return 0, e
+	}
+	id, _ = res.LastInsertId()
+	return id, nil
+}
+
 func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 	f, e := uploadedFile(r)
 	if e != nil {
@@ -133,23 +222,42 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, e)
 		return
 	}
+	defer tx.Rollback()
 	result := importexport.Result{Errors: []importexport.RowError{}}
 	for _, row := range rows {
 		v := row.Values
-		var projectID int64
-		e = tx.QueryRow(`SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, v["项目"]).Scan(&projectID)
-		d := Device{ProjectID: FlexID(projectID), Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: map[string]string{"维保中": "active", "已续保": "renewed", "已下架": "retired"}[v["状态"]], Owner: v["负责人"], ContractNo: v["合同号"], Notes: v["备注"]}
-		if e != nil {
-			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "项目不存在"})
+		status, err := importStatus(v["状态"])
+		if err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		if e = validateDevice(d); e != nil {
-			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: e.Error()})
+		costs, err := parseImportCosts(v)
+		if err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		_, e = tx.Exec(`INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,owner,contract_no,notes) VALUES(?,?,?,?,?,?,?,?,?,?)`, d.ProjectID, d.Vendor, d.Model, d.Serial, d.Start, d.End, defaultStatus(d.Status), d.Owner, d.ContractNo, d.Notes)
-		if e != nil {
-			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "导入失败：SN 可能重复"})
+		d := Device{Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: status, Owner: v["负责人"], ContractNo: v["合同号"], Notes: v["备注"], MaintenanceCosts: costs}
+		if err = validateDevice(&d); err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
+			continue
+		}
+		projectID, err := importProjectID(r.Context(), tx, v["项目"])
+		if err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "项目处理失败：" + err.Error()})
+			continue
+		}
+		res, err := tx.ExecContext(r.Context(), `INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,owner,contract_no,notes) VALUES(?,?,?,?,?,?,?,?,?,?)`, nullableProjectID(FlexID(projectID)), d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Owner, d.ContractNo, d.Notes)
+		if err != nil {
+			msg := "导入失败：同一项目下 SN 可能重复"
+			if projectID == 0 {
+				msg = "导入失败：设备信息重复或不完整"
+			}
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: msg})
+			continue
+		}
+		deviceID, _ := res.LastInsertId()
+		if err = insertMaintenanceCosts(r.Context(), tx, deviceID, d.MaintenanceCosts); err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "维保金额保存失败：" + err.Error()})
 			continue
 		}
 		result.Imported++
@@ -162,7 +270,7 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 	ok(w, result)
 }
 
-var deviceImportColumns = []string{"厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "备注"}
+var deviceImportColumns = []string{"厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "备注", "第1次维保金额", "第2次维保金额", "第3次维保金额"}
 
 func (s *Server) projectDeviceTemplate(w http.ResponseWriter, r *http.Request) {
 	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -224,16 +332,33 @@ func (s *Server) importProjectDevices(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, e)
 		return
 	}
+	defer tx.Rollback()
 	result := importexport.Result{Errors: []importexport.RowError{}}
 	for _, row := range rows {
 		v := row.Values
-		d := Device{ProjectID: FlexID(id), Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: map[string]string{"维保中": "active", "已续保": "renewed", "已下架": "retired"}[v["状态"]], Owner: v["负责人"], ContractNo: contract, Notes: v["备注"]}
-		if e = validateDevice(d); e != nil {
+		status, err := importStatus(v["状态"])
+		if err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
+			continue
+		}
+		costs, err := parseImportCosts(v)
+		if err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
+			continue
+		}
+		d := Device{ProjectID: FlexID(id), Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: status, Owner: v["负责人"], ContractNo: contract, Notes: v["备注"], MaintenanceCosts: costs}
+		if e = validateDevice(&d); e != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: e.Error()})
 			continue
 		}
-		if _, e = tx.Exec(`INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,owner,contract_no,notes) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, d.Vendor, d.Model, d.Serial, d.Start, d.End, defaultStatus(d.Status), d.Owner, d.ContractNo, d.Notes); e != nil {
+		res, err := tx.ExecContext(r.Context(), `INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,owner,contract_no,notes) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Owner, d.ContractNo, d.Notes)
+		if err != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "导入失败：SN 可能在项目内重复"})
+			continue
+		}
+		deviceID, _ := res.LastInsertId()
+		if err = insertMaintenanceCosts(r.Context(), tx, deviceID, d.MaintenanceCosts); err != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "维保金额保存失败：" + err.Error()})
 			continue
 		}
 		result.Imported++
@@ -323,7 +448,7 @@ func (s *Server) testDevicePush(w http.ResponseWriter, r *http.Request) {
 	// The body is optional: without it the built-in test message is used.
 	_ = decode(r, &body)
 	var p, c, v, m, sn, end, owner string
-	e = s.db.QueryRow(`SELECT p.name,p.customer,d.vendor,d.model,d.serial_number,d.maintenance_end,COALESCE(NULLIF(d.owner,''),p.owner) FROM devices d JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&p, &c, &v, &m, &sn, &end, &owner)
+	e = s.db.QueryRow(`SELECT COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_end,COALESCE(NULLIF(d.owner,''),COALESCE(p.owner,'')) FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&p, &c, &v, &m, &sn, &end, &owner)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "设备不存在")
 		return
