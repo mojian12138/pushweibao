@@ -19,15 +19,62 @@ import (
 )
 
 type Project struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Customer    string `json:"customer"`
-	Contact     string `json:"contact"`
-	Notes       string `json:"notes"`
-	ContractNo  string `json:"contract_no"`
-	Owner       string `json:"owner"`
-	DeviceCount int    `json:"device_count,omitempty"`
-	NearestDue  string `json:"nearest_due,omitempty"`
+	ID             int64  `json:"id"`
+	Name           string `json:"name"`
+	Customer       string `json:"customer"`
+	Contact        string `json:"contact"`
+	CustomerPhone  string `json:"customer_phone"`
+	Notes          string `json:"notes"`
+	ContractNo     string `json:"contract_no"`
+	Owner          string `json:"owner"`
+	PartnerType    string `json:"partner_type"`
+	PartnerCompany string `json:"partner_company"`
+	PartnerContact string `json:"partner_contact"`
+	PartnerPhone   string `json:"partner_phone"`
+	DeviceCount    int    `json:"device_count,omitempty"`
+	NearestDue     string `json:"nearest_due,omitempty"`
+}
+
+// ProjectInfo is the project record as it travels with a device: the device
+// page shows and edits the customer and partner details of the project
+// without needing a second lookup.
+type ProjectInfo struct {
+	ID             int64  `json:"id,omitempty"`
+	Name           string `json:"name,omitempty"`
+	Customer       string `json:"customer"`
+	Contact        string `json:"contact"`
+	CustomerPhone  string `json:"customer_phone"`
+	Notes          string `json:"notes"`
+	ContractNo     string `json:"contract_no"`
+	Owner          string `json:"owner"`
+	PartnerType    string `json:"partner_type"`
+	PartnerCompany string `json:"partner_company"`
+	PartnerContact string `json:"partner_contact"`
+	PartnerPhone   string `json:"partner_phone"`
+}
+
+func (p *ProjectInfo) trim() {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Customer = strings.TrimSpace(p.Customer)
+	p.Contact = strings.TrimSpace(p.Contact)
+	p.CustomerPhone = strings.TrimSpace(p.CustomerPhone)
+	p.Notes = strings.TrimSpace(p.Notes)
+	p.ContractNo = strings.TrimSpace(p.ContractNo)
+	p.Owner = strings.TrimSpace(p.Owner)
+	p.PartnerType = strings.TrimSpace(p.PartnerType)
+	p.PartnerCompany = strings.TrimSpace(p.PartnerCompany)
+	p.PartnerContact = strings.TrimSpace(p.PartnerContact)
+	p.PartnerPhone = strings.TrimSpace(p.PartnerPhone)
+}
+
+func (p *ProjectInfo) hasData() bool {
+	if p == nil {
+		return false
+	}
+	p.trim()
+	return p.Customer != "" || p.Contact != "" || p.CustomerPhone != "" || p.Notes != "" ||
+		p.ContractNo != "" || p.Owner != "" || p.PartnerType != "" || p.PartnerCompany != "" ||
+		p.PartnerContact != "" || p.PartnerPhone != ""
 }
 
 // MaintenanceCost is one maintenance visit of a device: the first visit,
@@ -61,6 +108,7 @@ type Device struct {
 	Remaining        int               `json:"remaining_days"`
 	MaintenanceCosts []MaintenanceCost `json:"maintenance_costs"`
 	MaintenanceTotal float64           `json:"maintenance_total"`
+	ProjectInfo      *ProjectInfo      `json:"project_info,omitempty"`
 }
 
 const maxMaintenanceCosts = 100
@@ -176,50 +224,110 @@ func nullableProjectID(id FlexID) any {
 	return int64(id)
 }
 
+type rowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// loadProjectInfo reads the whole project record of a device.
+func loadProjectInfo(ctx context.Context, q rowQueryer, id int64) (*ProjectInfo, error) {
+	p := &ProjectInfo{}
+	err := q.QueryRowContext(ctx, `SELECT id,name,customer,contact,customer_phone,notes,contract_no,owner,partner_type,partner_company,partner_contact,partner_phone FROM projects WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.Customer, &p.Contact, &p.CustomerPhone, &p.Notes, &p.ContractNo, &p.Owner, &p.PartnerType, &p.PartnerCompany, &p.PartnerContact, &p.PartnerPhone)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func saveProjectInfo(ctx context.Context, tx *sql.Tx, id int64, info *ProjectInfo) error {
+	info.trim()
+	_, err := tx.ExecContext(ctx, `UPDATE projects SET customer=?,contact=?,customer_phone=?,notes=?,contract_no=?,owner=?,partner_type=?,partner_company=?,partner_contact=?,partner_phone=? WHERE id=?`,
+		info.Customer, info.Contact, info.CustomerPhone, info.Notes, info.ContractNo, info.Owner, info.PartnerType, info.PartnerCompany, info.PartnerContact, info.PartnerPhone, id)
+	return err
+}
+
+func insertProject(ctx context.Context, tx *sql.Tx, name string, info *ProjectInfo) (int64, error) {
+	if info == nil {
+		info = &ProjectInfo{}
+	}
+	info.trim()
+	res, err := tx.ExecContext(ctx, `INSERT INTO projects(name,customer,contact,customer_phone,notes,contract_no,owner,partner_type,partner_company,partner_contact,partner_phone) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		name, info.Customer, info.Contact, info.CustomerPhone, info.Notes, info.ContractNo, info.Owner, info.PartnerType, info.PartnerCompany, info.PartnerContact, info.PartnerPhone)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
 // resolveDeviceProject turns either an existing project id or a project
 // name typed in the device form into the project the device belongs to.
-// A blank name leaves the device standalone, the way a single purchase has
-// no project.
+// When the form carries project_info it also saves the customer and partner
+// details, for a new project or an existing one alike. A blank name leaves
+// the device standalone, the way a single purchase has no project.
 func resolveDeviceProject(ctx context.Context, tx *sql.Tx, d *Device) error {
+	info := d.ProjectInfo
+	if info != nil {
+		info.trim()
+	}
+	name := strings.TrimSpace(d.ProjectName)
+	if d.ProjectID <= 0 && name == "" && info != nil {
+		name = info.Name
+	}
+	var projectID int64
 	if d.ProjectID > 0 {
-		var name string
-		e := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id=?`, int64(d.ProjectID)).Scan(&name)
+		projectID = int64(d.ProjectID)
+		var existingName string
+		e := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id=?`, projectID).Scan(&existingName)
 		if e == sql.ErrNoRows {
 			return fmt.Errorf("所属项目不存在")
 		}
 		if e != nil {
 			return e
 		}
-		d.Project = name
-		return nil
-	}
-	name := strings.TrimSpace(d.ProjectName)
-	if name == "" {
+		if info != nil {
+			if e = saveProjectInfo(ctx, tx, projectID, info); e != nil {
+				return e
+			}
+		}
+	} else if name != "" {
+		e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&projectID)
+		if e == sql.ErrNoRows {
+			projectID, e = insertProject(ctx, tx, name, info)
+			if e != nil {
+				return e
+			}
+		} else if e != nil {
+			return e
+		} else if info != nil {
+			if e = saveProjectInfo(ctx, tx, projectID, info); e != nil {
+				return e
+			}
+		}
+	} else {
+		if info != nil && info.hasData() {
+			return fmt.Errorf("填写项目信息时项目名称必填")
+		}
 		d.ProjectID = 0
 		d.Project = ""
+		d.Customer = ""
+		d.ProjectInfo = nil
 		return nil
 	}
-	var id int64
-	var existing string
-	e := tx.QueryRowContext(ctx, `SELECT id,name FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id, &existing)
-	if e == sql.ErrNoRows {
-		res, err := tx.ExecContext(ctx, `INSERT INTO projects(name) VALUES(?)`, name)
-		if err != nil {
-			return err
-		}
-		id, _ = res.LastInsertId()
-		existing = name
-	} else if e != nil {
+	loaded, e := loadProjectInfo(ctx, tx, projectID)
+	if e != nil {
 		return e
 	}
-	d.ProjectID = FlexID(id)
-	d.Project = existing
+	d.ProjectID = FlexID(projectID)
+	d.Project = loaded.Name
+	d.Customer = loaded.Customer
+	d.ProjectInfo = loaded
 	return nil
 }
 
 func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	rows, err := s.db.Query(`SELECT p.id,p.name,p.customer,p.contact,p.notes,p.contract_no,p.owner,COUNT(d.id),COALESCE(MIN(CASE WHEN d.status='active' THEN d.maintenance_end END),'') FROM projects p LEFT JOIN devices d ON d.project_id=p.id WHERE (?='' OR p.name LIKE ? OR p.customer LIKE ? OR p.contact LIKE ?) GROUP BY p.id ORDER BY p.name`, q, "%"+q+"%", "%"+q+"%", "%"+q+"%")
+	rows, err := s.db.Query(`SELECT p.id,p.name,p.customer,p.contact,p.customer_phone,p.notes,p.contract_no,p.owner,p.partner_type,p.partner_company,p.partner_contact,p.partner_phone,COUNT(d.id),COALESCE(MIN(CASE WHEN d.status='active' THEN d.maintenance_end END),'') FROM projects p LEFT JOIN devices d ON d.project_id=p.id WHERE (?='' OR p.name LIKE ? OR p.customer LIKE ? OR p.contact LIKE ? OR p.customer_phone LIKE ? OR p.partner_company LIKE ? OR p.partner_contact LIKE ? OR p.owner LIKE ?) GROUP BY p.id ORDER BY p.name`,
+		q, "%"+q+"%", "%"+q+"%", "%"+q+"%", "%"+q+"%", "%"+q+"%", "%"+q+"%", "%"+q+"%")
 	if err != nil {
 		errorResponse(w, err)
 		return
@@ -228,7 +336,7 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	out := []Project{}
 	for rows.Next() {
 		var p Project
-		if err = rows.Scan(&p.ID, &p.Name, &p.Customer, &p.Contact, &p.Notes, &p.ContractNo, &p.Owner, &p.DeviceCount, &p.NearestDue); err != nil {
+		if err = rows.Scan(&p.ID, &p.Name, &p.Customer, &p.Contact, &p.CustomerPhone, &p.Notes, &p.ContractNo, &p.Owner, &p.PartnerType, &p.PartnerCompany, &p.PartnerContact, &p.PartnerPhone, &p.DeviceCount, &p.NearestDue); err != nil {
 			errorResponse(w, err)
 			return
 		}
@@ -240,13 +348,28 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	ok(w, out)
 }
+func trimProjectFields(p *Project) {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Customer = strings.TrimSpace(p.Customer)
+	p.Contact = strings.TrimSpace(p.Contact)
+	p.CustomerPhone = strings.TrimSpace(p.CustomerPhone)
+	p.Notes = strings.TrimSpace(p.Notes)
+	p.ContractNo = strings.TrimSpace(p.ContractNo)
+	p.Owner = strings.TrimSpace(p.Owner)
+	p.PartnerType = strings.TrimSpace(p.PartnerType)
+	p.PartnerCompany = strings.TrimSpace(p.PartnerCompany)
+	p.PartnerContact = strings.TrimSpace(p.PartnerContact)
+	p.PartnerPhone = strings.TrimSpace(p.PartnerPhone)
+}
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	var p Project
 	if decode(r, &p) != nil || strings.TrimSpace(p.Name) == "" {
 		fail(w, 400, "VALIDATION", "项目名必填")
 		return
 	}
-	res, err := s.db.Exec(`INSERT INTO projects(name,customer,contact,notes,contract_no,owner) VALUES(?,?,?,?,?,?)`, strings.TrimSpace(p.Name), p.Customer, p.Contact, p.Notes, p.ContractNo, p.Owner)
+	trimProjectFields(&p)
+	res, err := s.db.Exec(`INSERT INTO projects(name,customer,contact,customer_phone,notes,contract_no,owner,partner_type,partner_company,partner_contact,partner_phone) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		p.Name, p.Customer, p.Contact, p.CustomerPhone, p.Notes, p.ContractNo, p.Owner, p.PartnerType, p.PartnerCompany, p.PartnerContact, p.PartnerPhone)
 	if err != nil {
 		errorResponse(w, err)
 		return
@@ -262,7 +385,9 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", "项目数据无效")
 		return
 	}
-	res, err := s.db.Exec(`UPDATE projects SET name=?,customer=?,contact=?,notes=?,contract_no=?,owner=? WHERE id=?`, p.Name, p.Customer, p.Contact, p.Notes, p.ContractNo, p.Owner, id)
+	trimProjectFields(&p)
+	res, err := s.db.Exec(`UPDATE projects SET name=?,customer=?,contact=?,customer_phone=?,notes=?,contract_no=?,owner=?,partner_type=?,partner_company=?,partner_contact=?,partner_phone=? WHERE id=?`,
+		p.Name, p.Customer, p.Contact, p.CustomerPhone, p.Notes, p.ContractNo, p.Owner, p.PartnerType, p.PartnerCompany, p.PartnerContact, p.PartnerPhone, id)
 	if err != nil {
 		errorResponse(w, err)
 		return
@@ -276,6 +401,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	s.auditMutation(r, systemlog.CategoryData, "project_updated", "project", id, fmt.Sprintf("项目=%s 客户=%s 联系人=%s 负责人=%s", p.Name, p.Customer, p.Contact, p.Owner))
 	ok(w, p)
 }
+
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	deleteByID(w, r, s, "projects", "项目")
 }
@@ -287,7 +413,9 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	vendor := r.URL.Query().Get("vendor")
 	from, to := r.URL.Query().Get("from"), r.URL.Query().Get("to")
 	today := time.Now().In(mustLocation(s.timezone())).Format("2006-01-02")
-	query := `SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override,CAST(julianday(d.maintenance_end)-julianday(?) AS INTEGER) FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE 1=1`
+	query := `SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override,CAST(julianday(d.maintenance_end)-julianday(?) AS INTEGER),
+		COALESCE(p.contact,''),COALESCE(p.customer_phone,''),COALESCE(p.owner,''),COALESCE(p.contract_no,''),COALESCE(p.partner_type,''),COALESCE(p.partner_company,''),COALESCE(p.partner_contact,''),COALESCE(p.partner_phone,''),COALESCE(p.notes,'')
+		FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE 1=1`
 	args := []any{today}
 	if project != "" {
 		switch project {
@@ -329,9 +457,14 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		args = append(args, today)
 	}
 	if q != "" {
-		query += ` AND (d.vendor LIKE ? OR d.model LIKE ? OR d.serial_number LIKE ? OR p.name LIKE ? OR p.customer LIKE ? OR d.owner LIKE ? OR d.contract_no LIKE ? OR d.notes LIKE ?)`
 		like := "%" + q + "%"
-		args = append(args, like, like, like, like, like, like, like, like)
+		cols := []string{"d.vendor", "d.model", "d.serial_number", "p.name", "p.customer", "p.contact", "p.customer_phone", "d.owner", "p.owner", "d.contract_no", "p.contract_no", "d.notes", "p.notes", "p.partner_type", "p.partner_company", "p.partner_contact", "p.partner_phone"}
+		parts := make([]string, 0, len(cols))
+		for _, col := range cols {
+			parts = append(parts, col+" LIKE ?")
+			args = append(args, like)
+		}
+		query += ` AND (` + strings.Join(parts, " OR ") + `)`
 	}
 	query += ` ORDER BY d.maintenance_end,d.id`
 	rows, err := s.db.QueryContext(r.Context(), query, args...)
@@ -343,10 +476,15 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	ids := []int64{}
 	for rows.Next() {
 		var d Device
-		if err = rows.Scan(&d.ID, (*int64)(&d.ProjectID), &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride, &d.Remaining); err != nil {
+		var contact, customerPhone, projectOwner, projectContract, partnerType, partnerCompany, partnerContact, partnerPhone, projectNotes string
+		if err = rows.Scan(&d.ID, (*int64)(&d.ProjectID), &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride, &d.Remaining,
+			&contact, &customerPhone, &projectOwner, &projectContract, &partnerType, &partnerCompany, &partnerContact, &partnerPhone, &projectNotes); err != nil {
 			rows.Close()
 			errorResponse(w, err)
 			return
+		}
+		if d.ProjectID > 0 {
+			d.ProjectInfo = &ProjectInfo{ID: int64(d.ProjectID), Name: d.Project, Customer: d.Customer, Contact: contact, CustomerPhone: customerPhone, Notes: projectNotes, ContractNo: projectContract, Owner: projectOwner, PartnerType: partnerType, PartnerCompany: partnerCompany, PartnerContact: partnerContact, PartnerPhone: partnerPhone}
 		}
 		out = append(out, d)
 		ids = append(ids, d.ID)
@@ -437,10 +575,17 @@ func (s *Server) getDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var d Device
-	e = s.db.QueryRow(`SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&d.ID, (*int64)(&d.ProjectID), &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride)
+	var contact, customerPhone, projectOwner, projectContract, partnerType, partnerCompany, partnerContact, partnerPhone, projectNotes string
+	e = s.db.QueryRow(`SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override,
+		COALESCE(p.contact,''),COALESCE(p.customer_phone,''),COALESCE(p.owner,''),COALESCE(p.contract_no,''),COALESCE(p.partner_type,''),COALESCE(p.partner_company,''),COALESCE(p.partner_contact,''),COALESCE(p.partner_phone,''),COALESCE(p.notes,'')
+		FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&d.ID, (*int64)(&d.ProjectID), &d.Project, &d.Customer, &d.Vendor, &d.Model, &d.Serial, &d.Start, &d.End, &d.Status, &d.Notes, &d.Owner, &d.ContractNo, &d.StrategyOverride,
+		&contact, &customerPhone, &projectOwner, &projectContract, &partnerType, &partnerCompany, &partnerContact, &partnerPhone, &projectNotes)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "设备不存在")
 		return
+	}
+	if d.ProjectID > 0 {
+		d.ProjectInfo = &ProjectInfo{ID: int64(d.ProjectID), Name: d.Project, Customer: d.Customer, Contact: contact, CustomerPhone: customerPhone, Notes: projectNotes, ContractNo: projectContract, Owner: projectOwner, PartnerType: partnerType, PartnerCompany: partnerCompany, PartnerContact: partnerContact, PartnerPhone: partnerPhone}
 	}
 	d.Remaining = s.daysUntil(d.End)
 	costs, e := s.loadMaintenanceCosts(r.Context(), []int64{id})

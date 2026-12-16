@@ -47,6 +47,12 @@ func (s *Server) deviceTemplate(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, e)
 	}
 }
+
+// deviceOptions lists the preset choices of the device form. The vendor list
+// is shared with the import template so both offer the same starting names.
+func (s *Server) deviceOptions(w http.ResponseWriter, r *http.Request) {
+	ok(w, map[string]any{"vendors": importexport.VendorOptions})
+}
 func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 	f := excelize.NewFile()
 	defer f.Close()
@@ -54,7 +60,7 @@ func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
 		_ = f.SetCellValue("Sheet1", cell, column)
 	}
-	rows, err := s.db.Query(`SELECT name,customer,contact,contract_no,notes FROM projects ORDER BY name`)
+	rows, err := s.db.Query(`SELECT name,customer,contact,customer_phone,owner,contract_no,partner_type,partner_company,partner_contact,partner_phone,notes FROM projects ORDER BY name`)
 	if err != nil {
 		errorResponse(w, err)
 		return
@@ -62,7 +68,7 @@ func (s *Server) exportProjects(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	rowNumber := 2
 	for rows.Next() {
-		var values [5]string
+		var values [11]string
 		ptr := make([]any, len(values))
 		for i := range values {
 			ptr[i] = &values[i]
@@ -107,7 +113,8 @@ func (s *Server) importProjects(w http.ResponseWriter, r *http.Request) {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "项目名不能为空"})
 			continue
 		}
-		if _, e = tx.Exec(`INSERT INTO projects(name,customer,contact,contract_no,notes) VALUES(?,?,?,?,?)`, v["项目名"], v["客户"], v["联系人"], v["合同号"], v["备注"]); e != nil {
+		if _, e = tx.Exec(`INSERT INTO projects(name,customer,contact,customer_phone,owner,contract_no,partner_type,partner_company,partner_contact,partner_phone,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.TrimSpace(v["项目名"]), v["客户"], v["联系人"], v["客户联系方式"], v["项目负责人"], v["合同号"], v["代理/集成商类型"], v["代理/集成商公司"], v["代理/集成商联系人"], v["代理/集成商联系方式"], v["备注"]); e != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: e.Error()})
 			continue
 		}
@@ -182,27 +189,73 @@ func parseImportAmount(raw string) (float64, error) {
 	return v, nil
 }
 
+// projectInfoFromImport reads the optional project detail columns of a
+// device row. Blank columns leave the value out, so a second row of the same
+// project does not overwrite what the first row already filled.
+func projectInfoFromImport(v map[string]string) *ProjectInfo {
+	info := &ProjectInfo{
+		Customer:       v["客户名称"],
+		Contact:        v["客户联系人"],
+		CustomerPhone:  v["客户联系方式"],
+		Owner:          v["项目负责人"],
+		ContractNo:     v["项目合同号"],
+		PartnerType:    v["代理/集成商类型"],
+		PartnerCompany: v["代理/集成商公司"],
+		PartnerContact: v["代理/集成商联系人"],
+		PartnerPhone:   v["代理/集成商联系方式"],
+		Notes:          v["项目备注"],
+	}
+	info.trim()
+	if !info.hasData() {
+		return nil
+	}
+	return info
+}
+
+func fillIfNotEmpty(dst *string, src string) {
+	src = strings.TrimSpace(src)
+	if src != "" {
+		*dst = src
+	}
+}
+
 // importProjectID finds the project named in the 项目 column, creating it
 // when the name is new. A blank name is a standalone device, so the query
-// returns 0 and the device is stored without a project.
-func importProjectID(ctx context.Context, tx *sql.Tx, name string) (int64, error) {
+// returns 0 and the device is stored without a project. Non-empty project
+// details on the row fill a new project or update the matching fields of an
+// existing one without blanking fields another row set.
+func importProjectID(ctx context.Context, tx *sql.Tx, name string, info *ProjectInfo) (int64, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return 0, nil
 	}
 	var id int64
 	e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id)
-	if e == nil {
-		return id, nil
+	if e == sql.ErrNoRows {
+		return insertProject(ctx, tx, name, info)
 	}
-	if e != sql.ErrNoRows {
-		return 0, e
-	}
-	res, e := tx.ExecContext(ctx, `INSERT INTO projects(name) VALUES(?)`, name)
 	if e != nil {
 		return 0, e
 	}
-	id, _ = res.LastInsertId()
+	if info != nil {
+		current, err := loadProjectInfo(ctx, tx, id)
+		if err != nil {
+			return 0, err
+		}
+		fillIfNotEmpty(&current.Customer, info.Customer)
+		fillIfNotEmpty(&current.Contact, info.Contact)
+		fillIfNotEmpty(&current.CustomerPhone, info.CustomerPhone)
+		fillIfNotEmpty(&current.Owner, info.Owner)
+		fillIfNotEmpty(&current.ContractNo, info.ContractNo)
+		fillIfNotEmpty(&current.PartnerType, info.PartnerType)
+		fillIfNotEmpty(&current.PartnerCompany, info.PartnerCompany)
+		fillIfNotEmpty(&current.PartnerContact, info.PartnerContact)
+		fillIfNotEmpty(&current.PartnerPhone, info.PartnerPhone)
+		fillIfNotEmpty(&current.Notes, info.Notes)
+		if err = saveProjectInfo(ctx, tx, id, current); err != nil {
+			return 0, err
+		}
+	}
 	return id, nil
 }
 
@@ -227,6 +280,12 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 	result := importexport.Result{Errors: []importexport.RowError{}}
 	for _, row := range rows {
 		v := row.Values
+		projectName := strings.TrimSpace(v["项目"])
+		projectInfo := projectInfoFromImport(v)
+		if projectName == "" && projectInfo != nil {
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "填写项目信息时，需要在“项目”列填写项目名称"})
+			continue
+		}
 		status, err := importStatus(v["状态"])
 		if err != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
@@ -242,7 +301,7 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		projectID, err := importProjectID(r.Context(), tx, v["项目"])
+		projectID, err := importProjectID(r.Context(), tx, projectName, projectInfo)
 		if err != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "项目处理失败：" + err.Error()})
 			continue

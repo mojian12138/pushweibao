@@ -22,8 +22,19 @@ type Result struct {
 	Errors   []RowError `json:"errors"`
 }
 
-var DeviceColumns = []string{"项目", "厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "合同号", "备注", "第1次维保金额", "第2次维保金额", "第3次维保金额"}
-var ProjectColumns = []string{"项目名", "客户", "联系人", "合同号", "备注"}
+// VendorOptions are the common device vendors offered as suggestions in the
+// web form and as a dropdown in the import workbook. H3C comes first because
+// it is the vendor most of these maintenance contracts start with. The list
+// is only a suggestion: the form and the workbook both accept any typed name.
+var VendorOptions = []string{"H3C", "华为", "思科", "浪潮", "联想", "戴尔", "中兴", "锐捷", "深信服", "山石网科", "飞塔", "Juniper", "TP-Link", "海康威视", "大华"}
+
+var DeviceColumns = []string{
+	"项目", "厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "合同号", "备注",
+	"客户名称", "客户联系人", "客户联系方式", "项目负责人", "项目合同号",
+	"代理/集成商类型", "代理/集成商公司", "代理/集成商联系人", "代理/集成商联系方式", "项目备注",
+	"第1次维保金额", "第2次维保金额", "第3次维保金额",
+}
+var ProjectColumns = []string{"项目名", "客户", "联系人", "客户联系方式", "项目负责人", "合同号", "代理/集成商类型", "代理/集成商公司", "代理/集成商联系人", "代理/集成商联系方式", "备注"}
 
 func ReadXLSX(r io.Reader, required []string) ([]Row, error) {
 	book, e := excelize.OpenReader(r)

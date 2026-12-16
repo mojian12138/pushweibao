@@ -180,15 +180,19 @@ func TestDeviceImportCostsAndStandalone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows := [][]string{
-		{"", "浪潮", "NF5280M6", "SN-IMPORT-1", "2026/6/11", "2027/6/10", "", "李工", "DD-1", "单采设备", "600", "¥900.50", ""},
-		{"导入项目A", "华为", "S5720", "SN-IMPORT-2", "2026-01-01", "2026-12-31", "维保中", "张工", "HT-1", "", "1,200", "", ""},
-		{"", "H3C", "S5130", "SN-IMPORT-3", "2026-01-01", "2026-12-31", "错误状态", "", "", "", "", "", ""},
+	rows := []map[string]string{
+		{"厂商": "浪潮", "型号": "NF5280M6", "SN": "SN-IMPORT-1", "维保开始": "2026/6/11", "维保结束": "2027/6/10", "负责人": "李工", "合同号": "DD-1", "备注": "单采设备", "第1次维保金额": "600", "第2次维保金额": "¥900.50"},
+		{"项目": "导入项目A", "厂商": "华为", "型号": "S5720", "SN": "SN-IMPORT-2", "维保开始": "2026-01-01", "维保结束": "2026-12-31", "状态": "维保中", "负责人": "张工", "合同号": "HT-1",
+			"客户名称": "客户A", "客户联系人": "王主任", "客户联系方式": "13800000001", "项目负责人": "李工", "项目合同号": "PHT-1",
+			"代理/集成商类型": "集成商", "代理/集成商公司": "XX系统集成", "代理/集成商联系人": "赵经理", "代理/集成商联系方式": "13900000001", "项目备注": "项目备注A",
+			"第1次维保金额": "1,200"},
+		{"厂商": "H3C", "型号": "S5130", "SN": "SN-IMPORT-3", "维保开始": "2026-01-01", "维保结束": "2026-12-31", "状态": "错误状态"},
+		{"厂商": "H3C", "型号": "S5130", "SN": "SN-IMPORT-4", "维保开始": "2026-01-01", "维保结束": "2026-12-31", "客户名称": "孤客户"},
 	}
 	for r, row := range rows {
-		for c, value := range row {
+		for c, header := range importexport.DeviceColumns {
 			cell, _ := excelize.CoordinatesToCellName(c+1, r+2)
-			if err := book.SetCellValue("Sheet1", cell, value); err != nil {
+			if err := book.SetCellValue("Sheet1", cell, row[header]); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -207,12 +211,19 @@ func TestDeviceImportCostsAndStandalone(t *testing.T) {
 		t.Fatalf("imported = %v, want 2 (out=%v)", result["imported"], result)
 	}
 	importErrors := result["errors"].([]any)
-	if len(importErrors) != 1 {
-		t.Fatalf("import errors = %v, want one row error", importErrors)
+	if len(importErrors) != 2 {
+		t.Fatalf("import errors = %v, want two row errors", importErrors)
 	}
-	rowErr := importErrors[0].(map[string]any)
-	if int(rowErr["row"].(float64)) != 4 || !strings.Contains(rowErr["message"].(string), "状态") {
-		t.Errorf("unexpected import error: %v", rowErr)
+	errorByRow := map[int]string{}
+	for _, raw := range importErrors {
+		rowErr := raw.(map[string]any)
+		errorByRow[int(rowErr["row"].(float64))] = rowErr["message"].(string)
+	}
+	if !strings.Contains(errorByRow[4], "状态") {
+		t.Errorf("row 4 error = %q, want status error", errorByRow[4])
+	}
+	if !strings.Contains(errorByRow[5], "项目名称") {
+		t.Errorf("row 5 error = %q, want project-name error", errorByRow[5])
 	}
 
 	var projectID sql.NullInt64
@@ -221,6 +232,13 @@ func TestDeviceImportCostsAndStandalone(t *testing.T) {
 	}
 	if projectID.Valid {
 		t.Errorf("standalone imported device got project_id %d", projectID.Int64)
+	}
+	var rejected int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM devices WHERE serial_number='SN-IMPORT-4'`).Scan(&rejected); err != nil {
+		t.Fatal(err)
+	}
+	if rejected != 0 {
+		t.Errorf("device with project details but no project name was imported")
 	}
 	var soloDeviceID int64
 	if err := database.QueryRow(`SELECT id FROM devices WHERE serial_number='SN-IMPORT-1'`).Scan(&soloDeviceID); err != nil {
@@ -258,6 +276,15 @@ func TestDeviceImportCostsAndStandalone(t *testing.T) {
 	}
 	if secondTotal != 120000 {
 		t.Errorf("second device amount = %d, want 120000", secondTotal)
+	}
+	var customer, contact, customerPhone, owner, projectContract, partnerType, partnerCompany, partnerContact, partnerPhone, notes string
+	if err := database.QueryRow(`SELECT customer,contact,customer_phone,owner,contract_no,partner_type,partner_company,partner_contact,partner_phone,notes FROM projects WHERE name='导入项目A'`).
+		Scan(&customer, &contact, &customerPhone, &owner, &projectContract, &partnerType, &partnerCompany, &partnerContact, &partnerPhone, &notes); err != nil {
+		t.Fatal(err)
+	}
+	if customer != "客户A" || contact != "王主任" || customerPhone != "13800000001" || owner != "李工" || projectContract != "PHT-1" ||
+		partnerType != "集成商" || partnerCompany != "XX系统集成" || partnerContact != "赵经理" || partnerPhone != "13900000001" || notes != "项目备注A" {
+		t.Errorf("imported project details = %q %q %q %q %q %q %q %q %q %q", customer, contact, customerPhone, owner, projectContract, partnerType, partnerCompany, partnerContact, partnerPhone, notes)
 	}
 }
 

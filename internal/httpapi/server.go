@@ -66,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/logout", s.requireUser(http.HandlerFunc(s.logout)))
 	mux.Handle("GET /api/me", s.requireUser(http.HandlerFunc(s.me)))
 	mux.Handle("POST /api/password", s.requireUser(http.HandlerFunc(s.changePassword)))
+	mux.Handle("GET /api/device-options", s.requireUser(http.HandlerFunc(s.deviceOptions)))
 	mux.Handle("GET /api/projects", s.requireUser(http.HandlerFunc(s.listProjects)))
 	mux.Handle("POST /api/projects", s.requireAdmin(http.HandlerFunc(s.createProject)))
 	mux.Handle("PUT /api/projects/{id}", s.requireAdmin(http.HandlerFunc(s.updateProject)))
