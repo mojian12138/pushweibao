@@ -17,18 +17,40 @@ const FALLBACK_MARKERS = [
   {key:'notes',label:'备注',sample:'无'},
   {key:'owner',label:'负责人',sample:'李四'},
 ];
+// The grouped window list of a milestone reminder.
+const MILESTONE_MARKERS = [
+  ...FALLBACK_MARKERS,
+  {key:'milestone_items',label:'窗口内设备列表（按档位分组）',sample:'### ⏰ 剩余 ≤30 天 · 2 台'},
+];
+// The monthly summary markers. The section markers are what the built-in
+// templates use, so they have to be clickable as well.
 const SUMMARY_MARKERS = [
   {key:'month',label:'月份',sample:'2026-12'},
   {key:'count',label:'即将到期数量',sample:'3'},
   {key:'items',label:'即将到期明细',sample:'项目：示例项目 客户：示例客户'},
   {key:'expired',label:'已过期明细',sample:'项目：示例项目 客户：示例客户'},
   {key:'expired_count',label:'已过期数量',sample:'1'},
+  {key:'upcoming_section',label:'即将到期区块（带小标题与统计）',sample:'### 🔔 即将到期 · 2 台'},
+  {key:'expired_section',label:'已过期区块（带小标题与统计）',sample:'### ⛔ 已过期 · 1 台'},
+];
+// A title accepts the device markers and the summary counters of any kind.
+const TITLE_MARKERS = [
+  {key:'project',label:'项目名称',sample:'示例项目'},
+  {key:'customer',label:'客户名称',sample:'示例客户'},
+  {key:'device',label:'设备厂商与型号',sample:'示例厂商 XC-200'},
+  {key:'sn',label:'设备序列号',sample:'SN000123'},
+  {key:'end',label:'维保到期日期',sample:'2026-12-31'},
+  {key:'days',label:'剩余天数',sample:'30'},
+  {key:'owner',label:'负责人',sample:'李四'},
+  {key:'month',label:'汇总月份',sample:'2026-12'},
+  {key:'count',label:'即将到期数量',sample:'3'},
 ];
 
 // markerList returns the markers of a kind.
 function markerList(kind, forTitle){
-  if(kind==='monthly'&&!forTitle)return SUMMARY_MARKERS;
-  if(kind==='monthly'&&forTitle)return [...SUMMARY_MARKERS,...FALLBACK_MARKERS];
+  if(forTitle)return TITLE_MARKERS;
+  if(kind==='monthly')return SUMMARY_MARKERS;
+  if(kind==='milestone')return MILESTONE_MARKERS;
   return FALLBACK_MARKERS;
 }
 

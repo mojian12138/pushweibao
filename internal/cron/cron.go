@@ -56,12 +56,14 @@ func parseField(field string, min, max int, names map[string]int) (fieldSet, err
 	}
 	for _, part := range strings.Split(field, ",") {
 		step := 1
+		hasStep := false
 		if at := strings.Index(part, "/"); at >= 0 {
 			n, err := strconv.Atoi(part[at+1:])
 			if err != nil || n <= 0 {
 				return out, fmt.Errorf("步长无效：%s", part)
 			}
 			step = n
+			hasStep = true
 			part = part[:at]
 		}
 		lo, hi := min, max
@@ -91,9 +93,12 @@ func parseField(field string, min, max int, names map[string]int) (fieldSet, err
 				return out, fmt.Errorf("数值超出范围：%s", part)
 			}
 			lo, hi = v, v
-		}
-		if step > 1 && part == "*" {
-			lo = min
+			if hasStep {
+				// A single value with a step, such as 5/15, runs from
+				// that value through the end of the field, the same as
+				// 5-59/15 would.
+				hi = max
+			}
 		}
 		for v := lo; v <= hi; v += step {
 			out.values[v] = true

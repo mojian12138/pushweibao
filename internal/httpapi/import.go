@@ -369,7 +369,14 @@ func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 	var name, msg, recipients string
 	var tokenID int64
 	var format string
-	e = s.db.QueryRow(`SELECT name,template,recipients,COALESCE(token_id,0),format FROM strategies WHERE id=?`, id).Scan(&name, &msg, &recipients, &tokenID, &format)
+	// Use the live words of a bound template, the same way the list and the
+	// scheduler do, so a test push does not send the snapshot left behind
+	// when the template was edited.
+	e = s.db.QueryRow(`SELECT s.name,
+		CASE WHEN t.id IS NOT NULL THEN t.body_template ELSE s.template END,
+		s.recipients,COALESCE(s.token_id,0),
+		CASE WHEN t.id IS NOT NULL THEN t.format ELSE s.format END
+		FROM strategies s LEFT JOIN push_templates t ON t.id=s.template_id WHERE s.id=?`, id).Scan(&name, &msg, &recipients, &tokenID, &format)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "策略不存在")
 		return

@@ -946,43 +946,64 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
 		return
 	}
+	// Validate every field before writing anything, then save the whole
+	// form in one transaction. A later field failing must not leave the
+	// earlier ones half saved.
 	if x.Timezone != "" {
 		if _, e := time.LoadLocation(x.Timezone); e != nil {
 			fail(w, 400, "VALIDATION", "时区无效")
 			return
 		}
-		if _, e := s.db.ExecContext(r.Context(), `INSERT INTO settings(key,value) VALUES('timezone',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, x.Timezone); e != nil {
-			errorResponse(w, e)
-			return
+	}
+	if x.Channel != "" && !push.ValidChannel(x.Channel) {
+		fail(w, 400, "VALIDATION", "不支持的发送渠道："+x.Channel)
+		return
+	}
+	if x.Template != "" && !push.ValidTemplate(x.Template) {
+		fail(w, 400, "VALIDATION", "不支持的消息模板："+x.Template)
+		return
+	}
+	tx, e := s.db.BeginTx(r.Context(), nil)
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	defer tx.Rollback()
+	set := func(key, value string) error {
+		_, err := tx.ExecContext(r.Context(), `INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+		return err
+	}
+	write := func(key, value string) bool {
+		if err := set(key, value); err != nil {
+			errorResponse(w, err)
+			return false
 		}
+		return true
 	}
-	if x.Token != "" {
-		if _, e := s.db.ExecContext(r.Context(), `INSERT INTO settings(key,value) VALUES('pushplus_token',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, strings.TrimSpace(x.Token)); e != nil {
-			errorResponse(w, e)
-			return
-		}
+	if x.Timezone != "" && !write("timezone", x.Timezone) {
+		return
 	}
-	if x.Channel != "" {
-		if !push.ValidChannel(x.Channel) {
-			fail(w, 400, "VALIDATION", "不支持的发送渠道："+x.Channel)
-			return
-		}
-		s.saveSetting(r, "push.channel", x.Channel)
+	if x.Token != "" && !write("pushplus_token", strings.TrimSpace(x.Token)) {
+		return
 	}
-	if x.Template != "" {
-		if !push.ValidTemplate(x.Template) {
-			fail(w, 400, "VALIDATION", "不支持的消息模板："+x.Template)
-			return
-		}
-		s.saveSetting(r, "push.template", x.Template)
+	if x.Channel != "" && !write("push.channel", x.Channel) {
+		return
 	}
-	s.saveSetting(r, "push.option", x.Option)
-	s.saveSetting(r, "push.callback_url", x.Callback)
-	if x.Timeout > 0 {
-		s.saveSetting(r, "push.timeout_seconds", strconv.Itoa(x.Timeout))
+	if x.Template != "" && !write("push.template", x.Template) {
+		return
 	}
-	if x.Retries > 0 {
-		s.saveSetting(r, "push.retry_limit", strconv.Itoa(x.Retries))
+	if !write("push.option", x.Option) || !write("push.callback_url", x.Callback) {
+		return
+	}
+	if x.Timeout > 0 && !write("push.timeout_seconds", strconv.Itoa(x.Timeout)) {
+		return
+	}
+	if x.Retries > 0 && !write("push.retry_limit", strconv.Itoa(x.Retries)) {
+		return
+	}
+	if e = tx.Commit(); e != nil {
+		errorResponse(w, e)
+		return
 	}
 	changes := []string{}
 	if x.Timezone != "" {
@@ -1013,11 +1034,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.auditMutation(r, systemlog.CategorySystem, "settings_updated", "settings", 0, strings.Join(changes, "；"))
 	}
 	ok(w, map[string]bool{"saved": true})
-}
-
-// saveSetting writes a single settings key.
-func (s *Server) saveSetting(r *http.Request, key, value string) {
-	_, _ = s.db.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 }
 
 // pushDefaults reads the global push settings with the documented defaults.

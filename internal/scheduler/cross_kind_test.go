@@ -175,12 +175,17 @@ func assertNoRawMarkers(t *testing.T, texts ...string) {
 		}
 	}
 }
+
 // fixedTime points the scheduler at a known minute and day, so that a cron
 // schedule fires in a test.
 func fixedTime(t *testing.T, s *Scheduler, hour, minute int) {
 	t.Helper()
 	loc := time.FixedZone("CST", 8*60*60)
-	day := time.Date(2026, 11, 23, hour, minute, 0, 0, loc)
+	// Stay on today's date: the devices are seeded relative to time.Now,
+	// so a hard-coded day would silently shift their remaining days as the
+	// calendar moves on.
+	now := time.Now().In(loc)
+	day := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, loc)
 	s.Now = func() time.Time { return day }
 }
 

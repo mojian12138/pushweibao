@@ -140,7 +140,20 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 		}
 		return out
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,name,type,offsets,monthly_day,horizon_days,cycle_threshold,cycle_interval,template,title_template,item_template,recipients,COALESCE(token_id,0),format,COALESCE(cron_expr,'') FROM strategies WHERE enabled=1 ORDER BY sort_order,id`)
+	// A strategy bound to a template sends the words of that template as
+	// they are now. Reading the snapshot columns copied into the strategy
+	// when it was saved would keep sending the old words after the user
+	// edited the template, while the list and the preview already showed
+	// the new ones.
+	rows, err := s.DB.QueryContext(ctx, `SELECT s.id,s.name,s.type,s.offsets,s.monthly_day,s.horizon_days,s.cycle_threshold,s.cycle_interval,
+		CASE WHEN t.id IS NOT NULL THEN t.body_template ELSE s.template END,
+		CASE WHEN t.id IS NOT NULL THEN t.title_template ELSE s.title_template END,
+		CASE WHEN t.id IS NOT NULL THEN t.item_template ELSE s.item_template END,
+		s.recipients,COALESCE(s.token_id,0),
+		CASE WHEN t.id IS NOT NULL THEN t.format ELSE s.format END,
+		COALESCE(s.cron_expr,'')
+		FROM strategies s LEFT JOIN push_templates t ON t.id=s.template_id
+		WHERE s.enabled=1 ORDER BY s.sort_order,s.id`)
 	if err != nil {
 		return err
 	}
@@ -151,6 +164,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 			rows.Close()
 			return err
 		}
+		x.Format = template.NormalizeFormat(x.Format)
 		strategies = append(strategies, x)
 	}
 	if err = rows.Err(); err != nil {

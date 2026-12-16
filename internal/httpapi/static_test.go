@@ -80,6 +80,25 @@ func TestEditorAssetsAreServed(t *testing.T) {
 	}
 }
 
+// TestEditorOffersTheBuiltinMarkers checks that the marker buttons of the
+// template and strategy editors include the markers the built-in templates
+// actually use, so they can be inserted without typing them by hand.
+func TestEditorOffersTheBuiltinMarkers(t *testing.T) {
+	server, _ := newTestServer(t)
+	res, err := http.Get(server.URL + "/static/editor.js")
+	if err != nil {
+		t.Fatalf("fetch editor.js: %v", err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	js := string(body)
+	for _, marker := range []string{"milestone_items", "upcoming_section", "expired_section", "device"} {
+		if !strings.Contains(js, "key:'"+marker+"'") {
+			t.Errorf("editor.js does not offer the marker %q", marker)
+		}
+	}
+}
+
 // TestDownloadReadsTheResponseBody guards the download helper. It used to go
 // through api(), which turns a json answer into an object, so saving the
 // backup file failed with "Failed to execute 'createObjectURL' on 'URL'".

@@ -124,3 +124,33 @@ func TestDescribeNamesTheSchedule(t *testing.T) {
 		t.Errorf("describe = %q", got)
 	}
 }
+
+// TestParseSingleValueWithStep checks that "5/15" means starting at the
+// value and stepping through the rest of the field, as in cron, instead of
+// matching only the single minute 5.
+func TestParseSingleValueWithStep(t *testing.T) {
+	s := mustParse(t, "5/15 * * * *")
+	for _, minute := range []int{5, 20, 35, 50} {
+		at := time.Date(2026, 11, 19, 14, minute, 0, 0, zone())
+		if !s.Matches(at) {
+			t.Errorf("5/15 did not match minute %d", minute)
+		}
+	}
+	for _, minute := range []int{0, 6, 36, 51, 59} {
+		at := time.Date(2026, 11, 19, 14, minute, 0, 0, zone())
+		if s.Matches(at) {
+			t.Errorf("5/15 matched minute %d", minute)
+		}
+	}
+
+	hours := mustParse(t, "0 2/6 * * *")
+	for _, hour := range []int{2, 8, 14, 20} {
+		at := time.Date(2026, 11, 19, hour, 0, 0, 0, zone())
+		if !hours.Matches(at) {
+			t.Errorf("2/6 did not match hour %d", hour)
+		}
+	}
+	if hours.Matches(time.Date(2026, 11, 19, 21, 0, 0, 0, zone())) {
+		t.Error("2/6 matched hour 21")
+	}
+}
