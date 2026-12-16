@@ -91,6 +91,26 @@ func TestDeviceTemplateHasGuideSheetsAndStarredHeaders(t *testing.T) {
 	}
 }
 
+func TestDeviceTemplateHasNoDuplicateDeviceOwnerOrContractColumns(t *testing.T) {
+	for _, column := range DeviceColumns {
+		if column == "负责人" || column == "合同号" {
+			t.Errorf("DeviceColumns still has duplicate device column %q", column)
+		}
+	}
+	foundOwner, foundContract := false, false
+	for _, column := range DeviceColumns {
+		if column == "项目负责人" {
+			foundOwner = true
+		}
+		if column == "项目合同号" {
+			foundContract = true
+		}
+	}
+	if !foundOwner || !foundContract {
+		t.Errorf("DeviceColumns missing project owner/contract columns")
+	}
+}
+
 func TestDeviceTemplateVendorDropdownAllowsTypedValues(t *testing.T) {
 	start := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
 	var buf bytes.Buffer

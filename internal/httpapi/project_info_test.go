@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -200,5 +201,36 @@ func TestProjectDetailsTravelWithDevicesAndCanBeEdited(t *testing.T) {
 	}
 	if !nullProject.Valid || nullProject.Int64 != newProjectID {
 		t.Errorf("new project device project_id = %v, want %d", nullProject, newProjectID)
+	}
+}
+
+func TestProjectOwnerTakesPrecedenceOverLegacyDeviceOwner(t *testing.T) {
+	server, _ := newTestServerWithDB(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+	status, out := do(t, server, cookie, csrf, http.MethodPost, "/api/projects", map[string]any{
+		"name": "负责人优先级项目", "owner": "项目负责人", "contract_no": "PHT-1",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create project status = %d: %v", status, out)
+	}
+	projectID := int64(out["data"].(map[string]any)["id"].(float64))
+	status, out = do(t, server, cookie, csrf, http.MethodPost, "/api/devices", map[string]any{
+		"project_id": projectID, "vendor": "H3C", "model": "S5130", "serial_number": "SN-OWNER-1",
+		"maintenance_start": "2026-01-01", "maintenance_end": "2026-12-31",
+		"owner": "旧设备负责人", "contract_no": "旧设备合同",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create device status = %d: %v", status, out)
+	}
+	deviceID := int64(out["data"].(map[string]any)["id"].(float64))
+	status, out = do(t, server, cookie, csrf, http.MethodPost, "/api/preview/device/"+strconv.FormatInt(deviceID, 10), map[string]any{
+		"content": "负责人：{{owner}}",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("preview status = %d: %v", status, out)
+	}
+	content := out["data"].(map[string]any)["content"].(string)
+	if !strings.Contains(content, "项目负责人") || strings.Contains(content, "旧设备负责人") {
+		t.Errorf("preview owner = %q, want project owner", content)
 	}
 }

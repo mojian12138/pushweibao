@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -356,8 +357,16 @@ func TestImportMergesRepeatedProjectRows(t *testing.T) {
 	if err := database.QueryRow(`SELECT customer,contact,owner,partner_company,contract_no FROM projects WHERE name='合并项目'`).Scan(&customer, &contact, &owner, &company, &contract); err != nil {
 		t.Fatal(err)
 	}
-	if customer != "客户乙" || contact != "王主任" || owner != "李工" || company != "XX集成" || contract != "PHT-9" {
+	if customer != "客户甲" || contact != "王主任" || owner != "李工" || company != "XX集成" || contract != "PHT-9" {
 		t.Errorf("merged project = %q %q %q %q %q", customer, contact, owner, company, contract)
+	}
+	warnings := out["data"].(map[string]any)["warnings"].([]any)
+	if len(warnings) != 1 {
+		t.Fatalf("warnings = %v, want one conflict for 客户名称", warnings)
+	}
+	warning := warnings[0].(map[string]any)
+	if int(warning["row"].(float64)) != 4 || !strings.Contains(warning["message"].(string), "客户名称") || !strings.Contains(warning["message"].(string), "未覆盖") {
+		t.Errorf("warning = %v, want row 4 conflict on 客户名称", warning)
 	}
 	var withProject int
 	if err := database.QueryRow(`SELECT COUNT(*) FROM devices WHERE project_id=(SELECT id FROM projects WHERE name='合并项目')`).Scan(&withProject); err != nil {
@@ -365,6 +374,63 @@ func TestImportMergesRepeatedProjectRows(t *testing.T) {
 	}
 	if withProject != 4 {
 		t.Errorf("devices under merged project = %d, want 4", withProject)
+	}
+}
+
+func TestImportExistingProjectOnlyFillsBlankFieldsAndWarns(t *testing.T) {
+	server, database := newTestServerWithDB(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+	status, out := do(t, server, cookie, csrf, http.MethodPost, "/api/projects", map[string]any{
+		"name": "已有项目", "customer": "原客户", "owner": "李工", "contract_no": "PHT-OLD",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create project status = %d: %v", status, out)
+	}
+	payload := buildDeviceWorkbook(t, []map[string]string{
+		{"项目": "已有项目", "厂商": "H3C", "型号": "S5130", "SN": "SN-EX-1", "维保开始": "2026-01-01", "维保结束": "2026-12-31",
+			"客户名称": "表客户", "项目负责人": "表负责人", "客户联系人": "王主任", "代理/集成商公司": "新公司"},
+		{"项目": "已有项目", "厂商": "H3C", "型号": "S5130", "SN": "SN-EX-2", "维保开始": "2026-01-01", "维保结束": "2026-12-31",
+			"客户名称": "表客户", "客户联系方式": "13900000009"},
+		{"项目": "已有项目", "厂商": "H3C", "型号": "S5130", "SN": "SN-EX-3", "维保开始": "2026-01-01", "维保结束": "2026-12-31"},
+	})
+	status, out = postDeviceWorkbook(t, server, cookie, csrf, "/api/devices/import", "existing.xlsx", payload)
+	if status != http.StatusOK {
+		t.Fatalf("import status = %d: %v", status, out)
+	}
+	result := out["data"].(map[string]any)
+	if imported := int(result["imported"].(float64)); imported != 3 {
+		t.Fatalf("imported = %d, want 3: %v", imported, result)
+	}
+	warnings, ok := result["warnings"].([]any)
+	if !ok || len(warnings) != 3 {
+		t.Fatalf("warnings = %v, want 3 conflicts", result["warnings"])
+	}
+	warningRows := []int{}
+	for _, raw := range warnings {
+		w := raw.(map[string]any)
+		warningRows = append(warningRows, int(w["row"].(float64)))
+		msg := w["message"].(string)
+		if !strings.Contains(msg, "未覆盖") || !strings.Contains(msg, "已有项目") {
+			t.Errorf("warning message = %q", msg)
+		}
+	}
+	if warningRows[0] != 2 || warningRows[1] != 2 || warningRows[2] != 3 {
+		t.Errorf("warning rows = %v, want [2 2 3]", warningRows)
+	}
+	var customer, contact, customerPhone, owner, contract, company string
+	if err := database.QueryRow(`SELECT customer,contact,customer_phone,owner,contract_no,partner_company FROM projects WHERE name='已有项目'`).
+		Scan(&customer, &contact, &customerPhone, &owner, &contract, &company); err != nil {
+		t.Fatal(err)
+	}
+	if customer != "原客户" || contact != "王主任" || customerPhone != "13900000009" || owner != "李工" || contract != "PHT-OLD" || company != "新公司" {
+		t.Errorf("project after safe import = %q %q %q %q %q %q", customer, contact, customerPhone, owner, contract, company)
+	}
+	var projectCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM projects WHERE name='已有项目'`).Scan(&projectCount); err != nil {
+		t.Fatal(err)
+	}
+	if projectCount != 1 {
+		t.Errorf("project rows = %d, want 1", projectCount)
 	}
 }
 

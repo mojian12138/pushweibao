@@ -218,18 +218,60 @@ func projectInfoFromImport(v map[string]string) *ProjectInfo {
 	return info
 }
 
-func fillIfNotEmpty(dst *string, src string) {
-	src = strings.TrimSpace(src)
-	if src != "" {
-		*dst = src
+// importProjectConflict records a non-empty spreadsheet value that was not
+// applied because the project already has a different non-empty value.
+type importProjectConflict struct {
+	Field    string
+	Existing string
+	Incoming string
+}
+
+// mergeProjectInfo fills only the empty fields of dst from src. An existing
+// non-empty value is never overwritten; a different incoming value is
+// returned as a conflict so the import result can tell the operator. This
+// makes importing a sheet with incomplete or outdated project details safe:
+// it can complete a project archive but cannot blank or replace what the
+// system already knows.
+func mergeProjectInfo(dst, src *ProjectInfo) (bool, []importProjectConflict) {
+	if src == nil {
+		return false, nil
 	}
+	changed := false
+	conflicts := []importProjectConflict{}
+	mergeField := func(name string, target *string, incoming string) {
+		incoming = strings.TrimSpace(incoming)
+		if incoming == "" {
+			return
+		}
+		current := strings.TrimSpace(*target)
+		if current == "" {
+			*target = incoming
+			changed = true
+			return
+		}
+		if current != incoming {
+			conflicts = append(conflicts, importProjectConflict{Field: name, Existing: current, Incoming: incoming})
+		}
+	}
+	mergeField("客户名称", &dst.Customer, src.Customer)
+	mergeField("客户联系人", &dst.Contact, src.Contact)
+	mergeField("客户联系方式", &dst.CustomerPhone, src.CustomerPhone)
+	mergeField("项目负责人", &dst.Owner, src.Owner)
+	mergeField("项目合同号", &dst.ContractNo, src.ContractNo)
+	mergeField("代理/集成商类型", &dst.PartnerType, src.PartnerType)
+	mergeField("代理/集成商公司", &dst.PartnerCompany, src.PartnerCompany)
+	mergeField("代理/集成商联系人", &dst.PartnerContact, src.PartnerContact)
+	mergeField("代理/集成商联系方式", &dst.PartnerPhone, src.PartnerPhone)
+	mergeField("项目备注", &dst.Notes, src.Notes)
+	return changed, conflicts
 }
 
 // importProjectID finds the project named in the 项目 column, creating it
 // when the name is new. A blank name is a standalone device, so the query
 // returns 0 and the device is stored without a project. Non-empty project
-// details on the row fill a new project or update the matching fields of an
-// existing one without blanking fields another row set.
+// details on the row fill a new project; for an existing project they only
+// fill fields that are still empty, and values that differ from existing
+// data are reported as conflicts instead of overwriting it.
 //
 // The import resolves many rows that belong to the same project. The cache
 // keeps each project id and its merged details for the whole import, so the
@@ -248,63 +290,53 @@ func newImportProjectCache() *importProjectCache {
 	}
 }
 
-func mergeProjectInfo(dst, src *ProjectInfo) {
-	if src == nil {
-		return
-	}
-	fillIfNotEmpty(&dst.Customer, src.Customer)
-	fillIfNotEmpty(&dst.Contact, src.Contact)
-	fillIfNotEmpty(&dst.CustomerPhone, src.CustomerPhone)
-	fillIfNotEmpty(&dst.Owner, src.Owner)
-	fillIfNotEmpty(&dst.ContractNo, src.ContractNo)
-	fillIfNotEmpty(&dst.PartnerType, src.PartnerType)
-	fillIfNotEmpty(&dst.PartnerCompany, src.PartnerCompany)
-	fillIfNotEmpty(&dst.PartnerContact, src.PartnerContact)
-	fillIfNotEmpty(&dst.PartnerPhone, src.PartnerPhone)
-	fillIfNotEmpty(&dst.Notes, src.Notes)
-}
-
-func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, info *ProjectInfo) (int64, error) {
+func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, info *ProjectInfo) (int64, []importProjectConflict, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return 0, nil
+		return 0, nil, nil
 	}
 	if id, ok := c.ids[name]; ok {
-		if info != nil {
-			mergeProjectInfo(c.infos[id], info)
+		if info == nil {
+			return id, nil, nil
+		}
+		changed, conflicts := mergeProjectInfo(c.infos[id], info)
+		if changed {
 			c.dirty[id] = true
 		}
-		return id, nil
+		return id, conflicts, nil
 	}
 	var id int64
 	e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id)
 	if e == sql.ErrNoRows {
 		id, e = insertProject(ctx, tx, name, info)
 		if e != nil {
-			return 0, e
+			return 0, nil, e
 		}
 		loaded, err := loadProjectInfo(ctx, tx, id)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		c.ids[name] = id
 		c.infos[id] = loaded
-		return id, nil
+		return id, nil, nil
 	}
 	if e != nil {
-		return 0, e
+		return 0, nil, e
 	}
 	loaded, e := loadProjectInfo(ctx, tx, id)
 	if e != nil {
-		return 0, e
+		return 0, nil, e
 	}
 	c.ids[name] = id
 	c.infos[id] = loaded
-	if info != nil {
-		mergeProjectInfo(loaded, info)
+	if info == nil {
+		return id, nil, nil
+	}
+	changed, conflicts := mergeProjectInfo(loaded, info)
+	if changed {
 		c.dirty[id] = true
 	}
-	return id, nil
+	return id, conflicts, nil
 }
 
 // flush writes the project details merged across the rows of the import.
@@ -340,7 +372,7 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	result := importexport.Result{Errors: []importexport.RowError{}}
+	result := importexport.Result{Errors: []importexport.RowError{}, Warnings: []importexport.RowError{}}
 	projectCache := newImportProjectCache()
 	for _, row := range rows {
 		v := row.Values
@@ -349,6 +381,28 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 		if projectName == "" && projectInfo != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "填写项目信息时，需要在“项目”列填写项目名称"})
 			continue
+		}
+		// Older templates had device-level 负责人/合同号 columns. For a
+		// project row without the explicit project columns, use those legacy
+		// values as a one-time project fallback; standalone rows keep them
+		// in the legacy device columns as before.
+		if projectName != "" {
+			legacyOwner, legacyContract := strings.TrimSpace(v["负责人"]), strings.TrimSpace(v["合同号"])
+			if projectInfo == nil && (legacyOwner != "" || legacyContract != "") {
+				projectInfo = &ProjectInfo{}
+			}
+			if projectInfo != nil {
+				if projectInfo.Owner == "" {
+					projectInfo.Owner = legacyOwner
+				}
+				if projectInfo.ContractNo == "" {
+					projectInfo.ContractNo = legacyContract
+				}
+				projectInfo.trim()
+				if !projectInfo.hasData() {
+					projectInfo = nil
+				}
+			}
 		}
 		status, err := importStatus(v["状态"])
 		if err != nil {
@@ -360,15 +414,22 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		d := Device{Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: status, Owner: v["负责人"], ContractNo: v["合同号"], Notes: v["备注"], MaintenanceCosts: costs}
+		owner, contractNo := "", ""
+		if projectName == "" {
+			owner, contractNo = strings.TrimSpace(v["负责人"]), strings.TrimSpace(v["合同号"])
+		}
+		d := Device{Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: status, Owner: owner, ContractNo: contractNo, Notes: v["备注"], MaintenanceCosts: costs}
 		if err = validateDevice(&d); err != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		projectID, err := projectCache.id(r.Context(), tx, projectName, projectInfo)
+		projectID, conflicts, err := projectCache.id(r.Context(), tx, projectName, projectInfo)
 		if err != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: "项目处理失败：" + err.Error()})
 			continue
+		}
+		for _, conflict := range conflicts {
+			result.Warnings = append(result.Warnings, importexport.RowError{Number: row.Number, Message: fmt.Sprintf("项目「%s」的「%s」已有内容「%s」，本次填写的「%s」未覆盖；如需修改请在网页端编辑项目信息", projectName, conflict.Field, conflict.Existing, conflict.Incoming)})
 		}
 		res, err := tx.ExecContext(r.Context(), `INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,owner,contract_no,notes) VALUES(?,?,?,?,?,?,?,?,?,?)`, nullableProjectID(FlexID(projectID)), d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Owner, d.ContractNo, d.Notes)
 		if err != nil {
@@ -398,7 +459,7 @@ func (s *Server) importDevices(w http.ResponseWriter, r *http.Request) {
 	ok(w, result)
 }
 
-var deviceImportColumns = []string{"厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "备注", "第1次维保金额", "第2次维保金额", "第3次维保金额"}
+var deviceImportColumns = []string{"厂商", "型号", "SN", "维保开始", "维保结束", "状态", "备注", "第1次维保金额", "第2次维保金额", "第3次维保金额"}
 
 func (s *Server) projectDeviceTemplate(w http.ResponseWriter, r *http.Request) {
 	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -438,9 +499,8 @@ func (s *Server) importProjectDevices(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "项目编号无效")
 		return
 	}
-	var contract string
 	var exists int
-	if e = s.db.QueryRow(`SELECT COUNT(*),COALESCE(contract_no,'') FROM projects WHERE id=?`, id).Scan(&exists, &contract); e != nil || exists == 0 {
+	if e = s.db.QueryRow(`SELECT COUNT(*) FROM projects WHERE id=?`, id).Scan(&exists); e != nil || exists == 0 {
 		fail(w, 404, "NOT_FOUND", "项目不存在")
 		return
 	}
@@ -474,7 +534,7 @@ func (s *Server) importProjectDevices(w http.ResponseWriter, r *http.Request) {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: err.Error()})
 			continue
 		}
-		d := Device{ProjectID: FlexID(id), Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: status, Owner: v["负责人"], ContractNo: contract, Notes: v["备注"], MaintenanceCosts: costs}
+		d := Device{ProjectID: FlexID(id), Vendor: v["厂商"], Model: v["型号"], Serial: v["SN"], Start: v["维保开始"], End: v["维保结束"], Status: status, Notes: v["备注"], MaintenanceCosts: costs}
 		if e = validateDevice(&d); e != nil {
 			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: e.Error()})
 			continue
@@ -576,7 +636,7 @@ func (s *Server) testDevicePush(w http.ResponseWriter, r *http.Request) {
 	// The body is optional: without it the built-in test message is used.
 	_ = decode(r, &body)
 	var p, c, v, m, sn, end, owner string
-	e = s.db.QueryRow(`SELECT COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_end,COALESCE(NULLIF(d.owner,''),COALESCE(p.owner,'')) FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&p, &c, &v, &m, &sn, &end, &owner)
+	e = s.db.QueryRow(`SELECT COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_end,COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),'') FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.id=?`, id).Scan(&p, &c, &v, &m, &sn, &end, &owner)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "设备不存在")
 		return

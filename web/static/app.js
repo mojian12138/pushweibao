@@ -110,7 +110,7 @@ function deviceTable(ds){
       <td class="project-cell"><div class="project-cell-inner">${projectLabel(d)}${toggle}</div></td>
       <td>${esc(d.vendor)}</td><td>${esc(d.model)}</td><td>${esc(d.serial_number)}</td>
       <td>${esc(d.maintenance_start)}</td><td>${esc(d.maintenance_end)}</td><td>${daysTag(d.remaining_days)}</td>
-      <td>${costs.length} 次</td><td>${money(d.maintenance_total)}</td><td>${esc(d.owner||'')}</td><td>${status(d.status)}</td>${actions}
+      <td>${costs.length} 次</td><td>${money(d.maintenance_total)}</td><td>${esc((d.project_info&&d.project_info.owner)||d.owner||'')}</td><td>${status(d.status)}</td>${actions}
     </tr>`;
     const detail=hasProject?`<tr class="project-detail-row" data-project-for="${d.id}" hidden><td colspan="${colCount}">${projectInfoPanel(d)}</td></tr>`:'';
     return row+detail;
@@ -207,8 +207,8 @@ async function deviceModal(d={}){
   let mode=isEdit&&initialProject?'existing':'none';
   const modeOptions=[
     ['none','不关联项目（单采）','设备单独采购，不关联项目，也不需要填写项目信息。'],
-    ['existing','选择已有项目','复用已有项目的完整资料；可点“编辑项目信息”修改所选项目资料。'],
-    ['new','新增项目信息','填写新项目名称后建立项目，项目其他资料均可留空。'],
+    ['existing','选择已有项目','复用已有项目的完整资料；展开项目信息后可查看或修改所选项目资料。'],
+    ['new','新增项目信息','填写新项目名称后建立项目，项目其他资料可展开填写，也可留空。'],
   ];
   const wrap=document.createElement('div');wrap.className='modal-backdrop';
   wrap.innerHTML=`<section class="modal modal-wide device-modal">
@@ -227,22 +227,32 @@ async function deviceModal(d={}){
         </div>
         <div id="projectExistingBox" class="project-box" hidden>
           <label class="project-pick">选择已有项目<select name="existing_project"><option value="">请选择已有项目</option>${projects.map(p=>`<option value="${p.id}" ${initialProject&&Number(p.id)===Number(initialProject.id)?'selected':''}>${esc(p.name)}</option>`).join('')}</select></label>
-          <div id="projectSummary" class="project-summary"></div>
-          <div class="project-edit-bar">
-            <span class="muted" id="projectEditHint">当前直接复用该项目的完整资料，保存设备不会改动项目资料。</span>
-            <button type="button" class="secondary" id="toggleProjectEdit">编辑项目信息</button>
+          <div class="project-info-bar">
+            <span class="muted">项目资料默认收起，需要查看或修改时再展开。</span>
+            <button type="button" class="secondary" id="toggleExistingProjectInfo" aria-expanded="false" aria-controls="existingProjectInfoWrap">展开项目信息</button>
           </div>
-          <div id="projectEditFields" class="project-fields" hidden>${projectFieldGrid('ep_',initialProject||{})}</div>
+          <div id="existingProjectInfoWrap" hidden>
+            <div id="projectSummary" class="project-summary"></div>
+            <div class="project-edit-bar">
+              <span class="muted" id="projectEditHint">当前直接复用该项目的完整资料，保存设备不会改动项目资料。</span>
+              <button type="button" class="secondary" id="toggleProjectEdit">编辑项目信息</button>
+            </div>
+            <div id="projectEditFields" class="project-fields" hidden>${projectFieldGrid('ep_',initialProject||{})}</div>
+          </div>
         </div>
         <div id="projectNewBox" class="project-box" hidden>
           <div class="new-project-name"><label>项目名称（必填）<input name="new_project_name" maxlength="200" placeholder="例如：市第一医院机房维保项目"></label></div>
-          <div class="project-fields">${projectFieldGrid('np_')}</div>
+          <div class="project-info-bar">
+            <span class="muted">项目详细资料可留空，需要时展开填写。</span>
+            <button type="button" class="secondary" id="toggleNewProjectInfo" aria-expanded="false" aria-controls="newProjectInfoFields">展开项目信息</button>
+          </div>
+          <div id="newProjectInfoFields" class="project-fields" hidden>${projectFieldGrid('np_')}</div>
         </div>
       </section>
 
       <section class="span-2 form-section device-section">
         <div class="section-head">
-          <div><h3>② 设备信息</h3><p class="muted">填写设备本身的品牌、型号、SN、维保日期和负责人等信息。</p></div>
+          <div><h3>② 设备信息</h3><p class="muted">填写设备本身的品牌、型号、SN、维保日期和状态等信息；负责人和合同号统一在 ① 项目信息的“我方项目与合同”中维护。</p></div>
           <span class="section-tag">设备资料</span>
         </div>
         <div class="section-grid">
@@ -252,8 +262,6 @@ async function deviceModal(d={}){
           <label>状态<select name="status">${statusOptions}</select></label>
           <label>维保开始<input name="maintenance_start" type="date" value="${esc(d.maintenance_start||'')}" required></label>
           <label>维保结束<input name="maintenance_end" type="date" value="${esc(d.maintenance_end||'')}" required></label>
-          <label>负责人<input name="owner" value="${esc(d.owner||'')}"></label>
-          <label>合同号<input name="contract_no" value="${esc(d.contract_no||'')}"></label>
           <label class="span-2">设备策略覆盖<select name="strategy_override">${strategyOptions}</select></label>
           <label class="span-2">备注<textarea name="notes" rows="2">${esc(d.notes||'')}</textarea></label>
         </div>
@@ -279,7 +287,25 @@ async function deviceModal(d={}){
   const modeInputs=[...form.querySelectorAll('input[name="project_mode"]')];
   const existingSelect=form.elements['existing_project'];
   const toggleEditBtn=wrap.querySelector('#toggleProjectEdit');
+  const existingInfoToggle=wrap.querySelector('#toggleExistingProjectInfo');
+  const existingInfoWrap=wrap.querySelector('#existingProjectInfoWrap');
+  const newInfoToggle=wrap.querySelector('#toggleNewProjectInfo');
+  const newInfoFields=wrap.querySelector('#newProjectInfoFields');
   let editingExisting=false;
+  const setExistingInfoOpen=open=>{
+    if(!existingInfoToggle||!existingInfoWrap)return;
+    existingInfoWrap.hidden=!open;
+    existingInfoToggle.setAttribute('aria-expanded',String(open));
+    existingInfoToggle.textContent=open?'隐藏项目信息':'展开项目信息';
+  };
+  const setNewInfoOpen=open=>{
+    if(!newInfoToggle||!newInfoFields)return;
+    newInfoFields.hidden=!open;
+    newInfoToggle.setAttribute('aria-expanded',String(open));
+    newInfoToggle.textContent=open?'隐藏项目信息':'展开项目信息';
+  };
+  existingInfoToggle.onclick=()=>setExistingInfoOpen(existingInfoWrap.hidden);
+  newInfoToggle.onclick=()=>setNewInfoOpen(newInfoFields.hidden);
   const selectedProject=()=>projects.find(p=>String(p.id)===String(existingSelect.value));
   const populateExisting=()=>{
     const p=selectedProject();
@@ -306,7 +332,8 @@ async function deviceModal(d={}){
     if(!r.checked)return;
     const prev=mode;
     mode=r.value;
-    if(mode==='existing'&&prev!=='existing')editingExisting=false;
+    if(mode==='existing'&&prev!=='existing'){editingExisting=false;setExistingInfoOpen(false)}
+    if(mode==='new'&&prev!=='new')setNewInfoOpen(false);
     updateProjectMode();
   });
   existingSelect.onchange=()=>{editingExisting=false;populateExisting()};
@@ -340,7 +367,7 @@ async function deviceModal(d={}){
       costs.push({amount,note:costRows[i].note||''});
     }
     const f=new FormData(form);
-    const payload={vendor:f.get('vendor'),model:f.get('model'),serial_number:f.get('serial_number'),maintenance_start:f.get('maintenance_start'),maintenance_end:f.get('maintenance_end'),status:f.get('status'),strategy_override:Number(f.get('strategy_override')||0),owner:f.get('owner'),contract_no:f.get('contract_no'),notes:f.get('notes'),maintenance_costs:costs};
+    const payload={vendor:f.get('vendor'),model:f.get('model'),serial_number:f.get('serial_number'),maintenance_start:f.get('maintenance_start'),maintenance_end:f.get('maintenance_end'),status:f.get('status'),strategy_override:Number(f.get('strategy_override')||0),notes:f.get('notes'),maintenance_costs:costs};
     const chosenMode=form.querySelector('input[name="project_mode"]:checked')?.value||'none';
     if(chosenMode==='existing'){
       const pid=Number(existingSelect.value||0);
@@ -370,7 +397,7 @@ async function settings(){const [us,st,tk,opt,bi]=await Promise.all([api('/users
 function tokenTable(tokens){return table(['名称','类型','令牌值','群组编码','渠道','模板','状态','到期时间','备注','操作'],tokens.map(t=>[esc(t.name),t.kind==='user'?'用户令牌':t.kind==='message'?'消息令牌':'群组令牌',esc(t.token_masked||''),esc(t.topic_code||''),esc(t.channel),esc(t.template),`<span class="badge ${t.enabled?'':'warn'}">${t.enabled?'启用':'停用'}</span>`,esc(t.expires_at||''),esc(t.note||''),`<span class="row-actions"><button class="secondary tokenTest" data-id="${t.id}">测试</button><button class="secondary tokenEdit" data-id="${t.id}">编辑</button><button class="secondary tokenToggle" data-id="${t.id}" data-enabled="${t.enabled?'1':'0'}">${t.enabled?'停用':'启用'}</button><button class="danger tokenDel" data-id="${t.id}">删除</button></span>`]))}
 async function tokenModal(opt,t={}){const kinds=[['user','用户令牌'],['message','消息令牌'],['group','群组令牌']];modal(t.id?'编辑令牌':'新增令牌',[{name:'name',label:'令牌名称',required:true},{name:'kind',label:'令牌类型',type:'select',options:kinds},{name:'token',label:t.id?'令牌值（留空保持不变）':'令牌值',type:'password',required:!t.id},{name:'topic_code',label:'群组编码（群组令牌必填）'},{name:'channel',label:'发送渠道',type:'select',options:opt.channels.map(c=>[c.value,c.label+(c.free?'':'（收费）')])},{name:'template',label:'消息模板',type:'select',options:opt.templates.map(x=>[x,x])},{name:'option',label:'渠道配置参数 option'},{name:'callback_url',label:'回调地址 callbackUrl'},{name:'expires_at',label:'到期时间',type:'date'},{name:'note',label:'备注'},{name:'enabled',label:'状态',type:'select',options:[[true,'启用'],[false,'停用']]}],{...t,enabled:String(t.enabled??true),channel:t.channel||'wechat',template:t.template||'markdown',kind:t.kind||'user'},v=>{v.enabled=String(v.enabled)==='true';return action('/push-tokens'+(t.id?'/'+t.id:''),t.id?'PUT':'POST',v)})}
 async function userModal(tokens=[],u={}){const opts=[['','未绑定（使用策略或默认令牌）'],...tokens.map(t=>[t.id,t.name+(t.enabled?'':'（已停用）')])];modal(u.id?'管理账号':'新增账号',[{name:'username',label:'账号',required:!u.id},{name:'role',label:'角色',type:'select',options:[['admin','管理员'],['viewer','只读老板']]},{name:'password',label:u.id?'重置密码（留空不改）':'初始密码（至少12位）',type:'password',required:!u.id},{name:'push_token_id',label:'绑定推送令牌',type:'select',options:opts},{name:'active',label:'账号状态',type:'select',options:[[true,'启用'],[false,'停用']]}],{...u,active:String(u.active??true),push_token_id:String(u.push_token_id??'')},v=>{v.active=String(v.active)==='true';v.push_token_id=v.push_token_id?Number(v.push_token_id):0;const id=u.id;return action('/users'+(id?'/'+id:''),id?'PUT':'POST',v)})}
-function uploadFile(url){const input=document.createElement('input');input.type='file';input.accept='.xlsx';input.onchange=async()=>{const f=input.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);try{const res=await fetch('/api'+url,{method:'POST',headers:{'X-CSRF-Token':state.csrf},body:fd});const x=await res.json();if(!res.ok)throw Error(x.error?.message||'导入失败');const errors=(x.data.errors||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');alert(`导入完成：成功 ${x.data.imported} 条${errors?'\n\n失败明细：\n'+errors:''}`);render()}catch(e){alert(e.message)}};input.click()}
+function uploadFile(url){const input=document.createElement('input');input.type='file';input.accept='.xlsx';input.onchange=async()=>{const f=input.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);try{const res=await fetch('/api'+url,{method:'POST',headers:{'X-CSRF-Token':state.csrf},body:fd});const x=await res.json();if(!res.ok)throw Error(x.error?.message||'导入失败');const errors=(x.data.errors||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');const warnings=(x.data.warnings||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');alert(`导入完成：成功 ${x.data.imported} 条${warnings?'\n\n项目资料提示（已有非空内容未覆盖）：\n'+warnings:''}${errors?'\n\n失败明细：\n'+errors:''}`);render()}catch(e){alert(e.message)}};input.click()}
 // download saves a file the server produced. It reads the response itself
 // instead of going through api(): api() turns a json answer into an object,
 // and a download needs the bytes. The backup file is json, so this is the

@@ -477,7 +477,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 }
 
 func (s *Scheduler) devices(ctx context.Context) ([]device, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT d.id,COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(d.owner,''),COALESCE(p.owner,'')),d.strategy_override FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.status='active'`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT d.id,COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),''),d.strategy_override FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.status='active'`)
 	if err != nil {
 		return nil, err
 	}

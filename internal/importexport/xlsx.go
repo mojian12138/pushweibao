@@ -20,6 +20,9 @@ type RowError struct {
 type Result struct {
 	Imported int        `json:"imported"`
 	Errors   []RowError `json:"errors"`
+	// Warnings records rows that were imported but where existing project
+	// details were kept instead of being overwritten by the sheet.
+	Warnings []RowError `json:"warnings,omitempty"`
 }
 
 // VendorOptions are the common device vendors offered as suggestions in the
@@ -29,7 +32,7 @@ type Result struct {
 var VendorOptions = []string{"H3C", "华为", "思科", "浪潮", "联想", "戴尔", "中兴", "锐捷", "深信服", "山石网科", "飞塔", "Juniper", "TP-Link", "海康威视", "大华"}
 
 var DeviceColumns = []string{
-	"项目", "厂商", "型号", "SN", "维保开始", "维保结束", "状态", "负责人", "合同号", "备注",
+	"项目", "厂商", "型号", "SN", "维保开始", "维保结束", "状态", "备注",
 	"客户名称", "客户联系人", "客户联系方式", "项目负责人", "项目合同号",
 	"代理/集成商类型", "代理/集成商公司", "代理/集成商联系人", "代理/集成商联系方式", "项目备注",
 	"第1次维保金额", "第2次维保金额", "第3次维保金额",

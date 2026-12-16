@@ -78,3 +78,23 @@ func TestDeliverUsesTheFormatOfTheQueuedMessage(t *testing.T) {
 		t.Errorf("expected the message to be sent as it is, got %q", body.Content)
 	}
 }
+
+func TestDevicesUsesProjectOwnerBeforeLegacyDeviceOwner(t *testing.T) {
+	s := newScheduler(t)
+	res, err := s.DB.Exec(`INSERT INTO projects(name,customer,contact,owner,notes,contract_no) VALUES('项目A','客户','','项目负责人','','PHT-1')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, _ := res.LastInsertId()
+	if _, err = s.DB.Exec(`INSERT INTO devices(project_id,vendor,model,serial_number,maintenance_start,maintenance_end,status,owner,contract_no,notes) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		projectID, "厂商", "型号", "SN-1", "2026-01-01", "2026-12-31", "active", "旧设备负责人", "旧合同", ""); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := s.devices(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ds) != 1 || ds[0].Owner != "项目负责人" {
+		t.Fatalf("devices owner = %+v, want 项目负责人", ds)
+	}
+}

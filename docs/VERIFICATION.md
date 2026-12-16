@@ -167,3 +167,29 @@ go test ./internal/cron -run '^$' -fuzz '^FuzzParse$' -fuzztime 4s
 go test ./internal/template ./internal/cron ./internal/importexport ./internal/scheduler ./internal/httpapi \
   -run '^$' -bench . -benchtime 100ms -benchmem
 ```
+
+---
+
+## 5. 后续阶段：负责人去重、项目信息折叠与安全导入策略
+
+验证日期：2026-12-16。基线提交：`5be3f4f`。本阶段为界面与导入语义修正，未改动数据库 schema，未重跑性能基准。
+
+### 改动摘要
+
+1. **移除设备信息重复输入框**：`web/static/app.js` 删除设备区 `负责人`/`合同号` 编辑框与提交字段；负责人、合同号统一由项目信息维护。设备列表“负责人”优先显示项目负责人；调度提醒、预览、测试推送 SQL 改为 `COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),'')`（项目优先、旧设备列兜底）。更新设备时未显式传旧字段则保留旧列不覆盖。
+2. **项目信息展开/隐藏**：`选择已有项目` 和 `新增项目信息` 两种模式均增加“展开项目信息 / 隐藏项目信息”按钮与 `aria-expanded`，项目详情默认收起；已有项目展开后可继续使用“编辑项目信息”；CSS 增加 `[hidden]{display:none!important}` 防止网格样式覆盖隐藏属性。
+3. **导入已有项目安全合并**：`mergeProjectInfo` 改为只补充空字段，不覆盖任何已有非空值；同一次导入中同名项目首行非空值优先；仅填项目名称不改动项目；冲突逐行写入导入结果 `warnings`（保留原值、忽略导入值），前端弹窗展示提示。导入模板移除重复的设备“负责人”“合同号”列，旧模板项目行的这两列仅在项目对应列为空时作为兜底；更新模板说明与示例。
+4. **测试补充**：新增 `TestImportExistingProjectOnlyFillsBlankFieldsAndWarns`、`TestProjectOwnerTakesPrecedenceOverLegacyDeviceOwner`、`TestDevicesUsesProjectOwnerBeforeLegacyDeviceOwner`、`TestDeviceTemplateHasNoDuplicateDeviceOwnerOrContractColumns`；更新 `TestImportMergesRepeatedProjectRows`、`TestReadXLSXHeaderDetectionAndTrimming`、`TestStaticAssetsServeTheCurrentBuild`。测试函数总数 204 → 208。
+
+### 验证结果
+
+```sh
+go test ./... -count=1 -cover
+go vet ./...
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
+```
+
+- 全部测试通过；`go vet ./...` 无输出；静态二进制构建成功。
+- 覆盖率变化：`internal/httpapi` 63.7% → 64.4%；其余包与上一阶段持平。
+- 前端仍仅做静态标记检查（标记存在、重复输入框标记已移除），未引入 Node/浏览器运行时；本机未安装 Node，未执行 JS 引擎语法检查。
+- 验证强度边界同 `docs/INVARIANTS.md`：导入合并安全性与负责人优先级为单元/集成测试 + 书面论证，不是形式化证明。

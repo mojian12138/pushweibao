@@ -35,11 +35,12 @@
 | P1 | `devices.project_id` 可空，删除项目时设备保留并将 `project_id` 置空（`ON DELETE SET NULL`） | `internal/db/migrations/006_device_costs_optional_project.sql` | 机器可检验：`TestDeletingAProjectKeepsItsDevices`、`TestMigration006KeepsDevicesAndReferences` |
 | P2 | 项目内 SN 唯一；单采设备（`project_id IS NULL`）之间 SN 唯一；不同项目可使用相同 SN | 迁移 006 的 `UNIQUE(project_id, serial_number)` 与部分唯一索引 `idx_devices_standalone_serial` | 机器可检验：`TestDeviceMaintenanceCostsAndStandaloneProject`、`TestMigration006KeepsDevicesAndReferences`（重复单采 SN 被拒）；测试未穷举所有项目组合，由 SQLite 约束保证 |
 | P3 | 设备表单通过 `project_name` 解析项目：空名且无项目资料 => 单采（`project_id=0`）；空名但带项目资料 => 拒绝；已有名称 => 复用并更新完整项目资料；新名称 => 创建项目 | `resolveDeviceProject`、`createDevice`/`updateDevice`（`internal/httpapi/data.go`） | 机器可检验：`TestDeviceMaintenanceCostsAndStandaloneProject`、`TestProjectDetailsTravelWithDevicesAndCanBeEdited`、`TestGetDeviceReturnsProject` |
-| P4 | 设备负责人/合同号与项目负责人/合同号分开保存；设备接口返回 `project_info` 时包含项目全部字段 | 数据模型与读写 SQL | 机器可检验：`TestProjectDetailsTravelWithDevicesAndCanBeEdited` |
+| P4 | 负责人/合同号统一以项目的 `owner`/`contract_no` 为准：设备表单和导入模板不再提供重复的设备列；列表显示、提醒/预览/测试推送在设备关联项目时优先使用项目负责人，旧 `devices.owner/contract_no` 仅作兼容兜底，保存设备未显式传值时保留旧列不覆盖；设备接口返回 `project_info` 时包含项目全部字段 | `devices`/`projects` 读写 SQL、`web/static/app.js`、`preview.go`、`scheduler.go`、`import.go` | 机器可检验：`TestProjectDetailsTravelWithDevicesAndCanBeEdited`、`TestProjectOwnerTakesPrecedenceOverLegacyDeviceOwner`、`TestDevicesUsesProjectOwnerBeforeLegacyDeviceOwner`、`TestStaticAssetsServeTheCurrentBuild`（不再含 `name="owner"`/`name="contract_no"` 且守卫列表 fallback 标记）；书面论证：SQL `COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),'')` |
 | P5 | 删除设备时级联删除其维保金额行；`notification_outbox` 对设备的引用在删除后置空而非删除消息 | 迁移 006 外键 | 机器可检验：`TestMigration006KeepsDevicesAndReferences` |
-| P6 | 导入时项目信息列只在 `项目` 非空时生效；空 `项目` 的设备不带项目 | `importDevices`（`internal/httpapi/import.go`） | 机器可检验：`TestDeviceImportCostsAndStandalone` |
-| P7 | 同一次导入中同名项目只创建一行，分行的非空项目字段按顺序合并，空字段不覆盖已填值 | `importProjectCache`、`mergeProjectInfo`、`flush` | 机器可检验：`TestImportMergesRepeatedProjectRows`；书面论证：缓存按名称和项目 id 合并，事务提交前统一写入 |
+| P6 | 导入时项目信息列只在 `项目` 非空时生效；空 `项目` 的设备不带项目；旧模板设备行负责人/合同号仅在项目行对应项目列为空时作为项目资料兜底，单采行仍可保留旧设备列 | `importDevices`（`internal/httpapi/import.go`） | 机器可检验：`TestDeviceImportCostsAndStandalone` |
+| P7 | 导入更新已有项目时只补充空字段，不覆盖任何已有非空值；同一次导入中同名项目只创建一行，首行非空值优先，后续行只补空字段，空字段不覆盖已填值；仅填项目名称不会清空或改动项目资料 | `importProjectCache`、`mergeProjectInfo`、`flush`（`internal/httpapi/import.go`） | 机器可检验：`TestImportMergesRepeatedProjectRows`、`TestImportExistingProjectOnlyFillsBlankFieldsAndWarns`；书面论证：`mergeProjectInfo` 的 `mergeField` 仅在目标为空时赋值，非空且不同只记录冲突 |
 | P8 | 项目按名称查找有索引 `idx_projects_name`，出站消息尝试记录按 `outbox_id` 有索引 `idx_attempts_outbox` | `internal/db/migrations/008_indexes.sql` | 机器可检验：`TestLookupIndexesExist` |
+| P9 | 导入时被保留的已有非空字段冲突逐行写入 `warnings`（行号 + 字段 + 原值 + 导入值），导入仍成功并提交设备；前端导入完成弹窗展示 `warnings` | `importDevices`、`importexport.Result`、`web/static/app.js` | 机器可检验：`TestImportExistingProjectOnlyFillsBlankFieldsAndWarns`、`TestImportMergesRepeatedProjectRows`、`TestStaticAssetsServeTheCurrentBuild`（守卫 `x.data.warnings`） |
 
 ## 4. 导入模板与表头
 
@@ -47,7 +48,7 @@
 | --- | --- | --- | --- |
 | I1 | 模板表头中必需列带 `★` 装饰；`normalizeHeader` 去掉首尾空白与首尾的 `★☆*`，且幂等；列名内部的 `*` 保留 | `internal/importexport/xlsx.go` | 属性测试：`TestNormalizeHeaderProperty`、`TestReadXLSXHeaderDetectionAndTrimming`；模糊测试：`FuzzNormalizeHeader`（只搜索无反例，且第一次运行的过强断言已被修正为"首尾无标记 + 幂等"） |
 | I2 | 读取 XLSX 能在标题/说明等前置行之后找到表头行；模板默认带一条可导入的设备预设行和日期格式 | `ReadXLSX`、`WriteDeviceTemplate` | 机器可检验：`TestDeviceTemplateHasGuideSheetsAndStarredHeaders`、`TestDeviceTemplateComesWithPresetRow`、`TestReadXLSXLocatesPrefilledHeader` |
-| I3 | 厂商下拉预设由后端 `importexport.VendorOptions` 提供，首项为 `H3C`；Excel 列表验证不阻止手动输入 | `VendorOptions`、`device_template.go`、`deviceOptions` | 机器可检验：`TestDeviceOptionsStartWithH3C`、`TestDeviceTemplateVendorDropdownAllowsTypedValues` |
+| I3 | 厂商下拉预设由后端 `importexport.VendorOptions` 提供，首项为 `H3C`；Excel 列表验证不阻止手动输入；导入模板不再包含重复的设备负责人/合同号列 | `VendorOptions`、`device_template.go`、`deviceOptions` | 机器可检验：`TestDeviceOptionsStartWithH3C`、`TestDeviceTemplateVendorDropdownAllowsTypedValues`、`TestDeviceTemplateHasNoDuplicateDeviceOwnerOrContractColumns` |
 | I4 | 任意字节流都必须被 `ReadXLSX` 安全拒绝或解析，不能 panic | `ReadXLSX` | 模糊测试：`FuzzReadXLSX`；书面论证：使用 excelize 读取并返回错误 |
 | I5 | 上传超过 32 MB 返回 413，非 Excel 文件返回 400 | `uploadedFile`、`failUpload` | 机器可检验：`TestImportRejectsBodyAboveConfiguredLimit` |
 
@@ -119,7 +120,7 @@
 
 | 编号 | 不变量 | 落点 | 验证 |
 | --- | --- | --- | --- |
-| W1 | 内嵌 `app.js` 必须与后端接口字段同步；新增设备弹窗使用 `psRes.data`，项目信息与厂商选项标记存在 | `internal/httpapi/static_test.go` | 机器可检验：`TestStaticAssetsServeTheCurrentBuild`（守卫 `psRes.data`、`device-options`、`project_mode` 等标记）、`TestEditorAssetsAreServed` |
+| W1 | 内嵌 `app.js` 必须与后端接口字段同步；新增设备弹窗使用 `psRes.data`，项目信息与厂商选项标记存在；已有项目和新增项目模式均有项目信息展开/隐藏按钮且默认收起；设备信息区不含负责人/合同号重复输入框；列表负责人优先项目负责人 | `internal/httpapi/static_test.go` | 机器可检验：`TestStaticAssetsServeTheCurrentBuild`（守卫 `psRes.data`、`device-options`、`project_mode`、`toggleExistingProjectInfo`、`toggleNewProjectInfo`、`x.data.warnings` 等标记，并断言无 `name="owner"`/`name="contract_no"`）、`TestEditorAssetsAreServed`；前端仅静态标记检查，未执行真实浏览器交互 |
 | W2 | 时间选择使用小时/分钟下拉并通过控件 `.value` 读取；`picked()` 使用全局正则替换所有选项 | `web/static/notifications.js` | 机器可检验：`TestScheduleControlsReadTheirValues` |
 | W3 | 编辑器提供所有内置占位符按钮；页面按依赖顺序加载全部脚本 | `web/index.html`、`web/static/editor.js` | 机器可检验：`TestEditorAssetsAreServed`、`TestEditorOffersTheBuiltinMarkers` |
 

@@ -633,7 +633,10 @@ func (s *Server) updateDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", e.Error())
 		return
 	}
-	res, err := tx.ExecContext(r.Context(), `UPDATE devices SET project_id=?,vendor=?,model=?,serial_number=?,maintenance_start=?,maintenance_end=?,status=?,notes=?,owner=?,contract_no=?,strategy_override=? WHERE id=?`, nullableProjectID(d.ProjectID), d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Notes, d.Owner, d.ContractNo, d.StrategyOverride, id)
+	// Device-level owner/contract_no are legacy columns: the project form is
+	// the single editor for owner and contract number now, so a request that
+	// leaves them empty keeps whatever an older build stored.
+	res, err := tx.ExecContext(r.Context(), `UPDATE devices SET project_id=?,vendor=?,model=?,serial_number=?,maintenance_start=?,maintenance_end=?,status=?,notes=?,owner=CASE WHEN ?<>'' THEN ? ELSE owner END,contract_no=CASE WHEN ?<>'' THEN ? ELSE contract_no END,strategy_override=? WHERE id=?`, nullableProjectID(d.ProjectID), d.Vendor, d.Model, d.Serial, d.Start, d.End, d.Status, d.Notes, d.Owner, d.Owner, d.ContractNo, d.ContractNo, d.StrategyOverride, id)
 	if err != nil {
 		if isUniqueDeviceError(err) {
 			fail(w, 400, "VALIDATION", "SN 已存在：同一项目下或单采设备之间的 SN 不能重复")

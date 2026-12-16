@@ -31,9 +31,16 @@ func TestStaticAssetsServeTheCurrentBuild(t *testing.T) {
 
 	// Every one of these belongs to the push token work; if the UI is stale the
 	// page silently falls back to the old single-token form.
-	for _, marker := range []string{"'/push-tokens'", "tokenModal", "push_token_id", "token_masked", "令牌管理", "dataPanel", "wireDataPanel", "/backup/info", "psRes.data", "device-options", "toggleAllProjects", "project_mode", "project_info", "toggle-project-info", "projectEditFields", "partner_company", "customer_phone"} {
+	for _, marker := range []string{"'/push-tokens'", "tokenModal", "push_token_id", "token_masked", "令牌管理", "dataPanel", "wireDataPanel", "/backup/info", "psRes.data", "device-options", "toggleAllProjects", "project_mode", "project_info", "toggle-project-info", "projectEditFields", "partner_company", "customer_phone", "toggleExistingProjectInfo", "toggleNewProjectInfo", "existingProjectInfoWrap", "newProjectInfoFields", "展开项目信息", "隐藏项目信息", "d.project_info&&d.project_info.owner", "x.data.warnings"} {
 		if !strings.Contains(js, marker) {
 			t.Errorf("the embedded app.js is missing %q", marker)
+		}
+	}
+	// The device form no longer repeats owner/contract_no: the project
+	// section is the single editor for both.
+	for _, forbidden := range []string{`name="owner"`, `name="contract_no"`, `owner:f.get('owner')`, `contract_no:f.get('contract_no')`} {
+		if strings.Contains(js, forbidden) {
+			t.Errorf("the embedded app.js still has duplicate device field %q", forbidden)
 		}
 	}
 }

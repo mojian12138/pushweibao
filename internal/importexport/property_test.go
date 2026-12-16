@@ -67,7 +67,7 @@ func TestReadXLSXHeaderDetectionAndTrimming(t *testing.T) {
 		row := map[string]string{
 			"厂商": "H3C", "型号": "S5130", "SN": "SN-001",
 			"维保开始": "2026-01-01", "维保结束": "2026-12-31",
-			"负责人": " 张工 ", "备注": " 备注 ",
+			"项目负责人": " 张工 ", "备注": " 备注 ",
 		}
 		for i, column := range columns {
 			if value, ok := row[column]; ok {
@@ -93,7 +93,7 @@ func TestReadXLSXHeaderDetectionAndTrimming(t *testing.T) {
 		v := rows[0].Values
 		if v["厂商"] != "H3C" || v["型号"] != "S5130" || v["SN"] != "SN-001" ||
 			v["维保开始"] != "2026-01-01" || v["维保结束"] != "2026-12-31" ||
-			v["负责人"] != "张工" || v["备注"] != "备注" {
+			v["项目负责人"] != "张工" || v["备注"] != "备注" {
 			t.Errorf("round %d: values = %v", round, v)
 		}
 	}
