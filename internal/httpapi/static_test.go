@@ -31,7 +31,7 @@ func TestStaticAssetsServeTheCurrentBuild(t *testing.T) {
 
 	// Every one of these belongs to the push token work; if the UI is stale the
 	// page silently falls back to the old single-token form.
-	for _, marker := range []string{"'/push-tokens'", "tokenModal", "push_token_id", "token_masked", "令牌管理", "dataPanel", "wireDataPanel", "/backup/info"} {
+	for _, marker := range []string{"'/push-tokens'", "tokenModal", "push_token_id", "token_masked", "令牌管理", "dataPanel", "wireDataPanel", "/backup/info", "ps.data.map"} {
 		if !strings.Contains(js, marker) {
 			t.Errorf("the embedded app.js is missing %q", marker)
 		}

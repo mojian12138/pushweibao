@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 )
 
 func TestDeviceTemplateHasGuideSheetsAndStarredHeaders(t *testing.T) {
+	start := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
 	var buf bytes.Buffer
-	if err := WriteDeviceTemplate(&buf); err != nil {
+	if err := WriteDeviceTemplate(&buf, start); err != nil {
 		t.Fatal(err)
 	}
 	book, err := excelize.OpenReader(bytes.NewReader(buf.Bytes()))
@@ -75,16 +77,52 @@ func TestDeviceTemplateHasGuideSheetsAndStarredHeaders(t *testing.T) {
 	}
 }
 
-func TestDeviceTemplateHasNoDataRowsOnItsOwn(t *testing.T) {
+func TestDeviceTemplateComesWithPresetRow(t *testing.T) {
+	start := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
 	var buf bytes.Buffer
-	if err := WriteDeviceTemplate(&buf); err != nil {
+	if err := WriteDeviceTemplate(&buf, start); err != nil {
 		t.Fatal(err)
 	}
+	book, err := excelize.OpenReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer book.Close()
+	if hint, _ := book.GetCellValue("设备导入", "A2"); !strings.Contains(hint, "预设") {
+		t.Errorf("hint does not mention the preset row: %q", hint)
+	}
+	for _, cell := range []string{"E4", "F4"} {
+		idx, e := book.GetCellStyle("设备导入", cell)
+		if e != nil {
+			t.Fatal(e)
+		}
+		style, e := book.GetStyle(idx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if style.CustomNumFmt == nil || *style.CustomNumFmt != "yyyy-mm-dd" {
+			t.Errorf("%s date format = %v, want yyyy-mm-dd", cell, style.CustomNumFmt)
+		}
+	}
+
 	rows, err := ReadXLSX(bytes.NewReader(buf.Bytes()), DeviceColumns[:6])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 0 {
-		t.Fatalf("template should have no data rows, got %d", len(rows))
+	if len(rows) != 1 {
+		t.Fatalf("template preset rows = %d, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Number != 4 {
+		t.Errorf("preset row number = %d, want 4", row.Number)
+	}
+	want := map[string]string{
+		"项目": "", "厂商": "H3C", "型号": "H3C", "SN": "",
+		"维保开始": "2026-12-16", "维保结束": "2027-12-16", "状态": "维保中",
+	}
+	for column, value := range want {
+		if got := row.Values[column]; got != value {
+			t.Errorf("preset %s = %q, want %q", column, got, value)
+		}
 	}
 }

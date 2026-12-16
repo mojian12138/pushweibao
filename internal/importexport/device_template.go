@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -46,7 +47,12 @@ func guideForColumn(name string) (string, string) {
 // fixed headers, dropdown validation and cell comments, an instruction
 // sheet that explains every column and answers common questions, and a
 // filled example sheet. Only the first sheet is read by the importer.
-func WriteDeviceTemplate(w io.Writer) error {
+func WriteDeviceTemplate(w io.Writer, start time.Time) error {
+	if start.IsZero() {
+		start = time.Now()
+	}
+	start = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(1, 0, 0)
 	f := excelize.NewFile()
 	defer f.Close()
 	const dataSheet = "设备导入"
@@ -109,6 +115,15 @@ func WriteDeviceTemplate(w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	dateFormat := "yyyy-mm-dd"
+	dateStyle, err := f.NewStyle(&excelize.Style{
+		CustomNumFmt: &dateFormat,
+		Alignment:    &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border:       thinBorders("FFDCE3E5"),
+	})
+	if err != nil {
+		return err
+	}
 
 	// Row 1: title. Row 2: short reminder. Row 3: the header the importer
 	// looks for. Data starts at row 4.
@@ -119,9 +134,9 @@ func WriteDeviceTemplate(w io.Writer) error {
 	_ = f.SetRowHeight(dataSheet, 1, 28)
 
 	_ = f.MergeCell(dataSheet, "A2", lastCol+"2")
-	_ = f.SetCellValue(dataSheet, "A2", "请从第 4 行开始逐行填写设备，不要删除或修改第 3 行表头。带 ★ 的红色表头为必填项；项目留空表示单采设备；状态可下拉选择；金额只填数字。详细说明见“填写说明”工作表。")
+	_ = f.SetCellValue(dataSheet, "A2", "请从第 4 行起逐行填写设备。第 4 行已预设默认值（厂商/型号 H3C、维保开始为导出当天、维保结束为一年后），可按实际修改或删除；不要删除或修改第 3 行表头。带 ★ 的红色表头为必填项；项目留空表示单采设备；状态可下拉选择；日期格式为 YYYY-MM-DD；金额只填数字。详细说明见“填写说明”工作表。")
 	_ = f.SetCellStyle(dataSheet, "A2", lastCol+"2", hintStyle)
-	_ = f.SetRowHeight(dataSheet, 2, 34)
+	_ = f.SetRowHeight(dataSheet, 2, 44)
 
 	statusCol := 0
 	amountCols := []int{}
@@ -153,6 +168,17 @@ func WriteDeviceTemplate(w io.Writer) error {
 		}
 	}
 	_ = f.SetRowHeight(dataSheet, 3, 30)
+	// Row 4 shows what a filled row looks like: common vendor/model preset,
+	// maintenance starting on the export day and ending one year later.
+	// The date cells carry a yyyy-mm-dd number format, so editing them keeps
+	// the format the importer expects.
+	_ = f.SetCellValue(dataSheet, "B4", "H3C")
+	_ = f.SetCellValue(dataSheet, "C4", "H3C")
+	_ = f.SetCellValue(dataSheet, "E4", start)
+	_ = f.SetCellValue(dataSheet, "F4", end)
+	_ = f.SetCellValue(dataSheet, "G4", "维保中")
+	_ = f.SetCellStyle(dataSheet, "A4", lastCol+"4", bodyStyle)
+	_ = f.SetCellStyle(dataSheet, "E4", "F4", dateStyle)
 	_ = f.SetPanes(dataSheet, &excelize.Panes{Freeze: true, Split: false, YSplit: 3, TopLeftCell: "A4", ActivePane: "bottomLeft"})
 	_ = f.AutoFilter(dataSheet, "A3:"+lastCol+"1000", nil)
 	widths := map[string]float64{"项目": 28, "厂商": 14, "型号": 16, "SN": 20, "维保开始": 14, "维保结束": 14, "状态": 12, "负责人": 12, "合同号": 18, "备注": 30, "第1次维保金额": 16, "第2次维保金额": 16, "第3次维保金额": 16}
@@ -195,15 +221,16 @@ func WriteDeviceTemplate(w io.Writer) error {
 		{"一、先看这里：三步完成导入", "", "", "", ""},
 		{"1. 在“设备导入”工作表的第 4 行起，一行填写一台设备。", "", "", "", ""},
 		{"2. 带 ★ 的红色表头列（厂商、型号、SN、维保开始、维保结束）必须填写；其余列可留空。", "", "", "", ""},
-		{"3. 保存文件后回到系统“设备管理”，点击“批量导入 Excel”，选择这份文件即可。", "", "", "", ""},
+		{"3. 第 4 行已预设示例默认值（厂商/型号 H3C，维保开始为导出当天，维保结束为一年后），可按实际直接修改或删除；保存文件后回到系统“设备管理”，点击“批量导入 Excel”，选择这份文件即可。", "", "", "", ""},
 		{"二、填写时最容易问的问题", "", "", "", ""},
 		{"问：项目需要先在哪里建立吗？", "答：不需要。直接在“项目”列填写项目或客户名称即可；填写不存在的名称时系统会自动建立，留空就是单采设备。", "", "", ""},
-		{"问：日期怎么写？", "答：推荐 2026-06-11 或 2026/6/11，也可以直接使用 Excel 的日期格式。维保结束日期不能早于开始日期。", "", "", ""},
+		{"问：日期怎么写？", "答：日期列已设置 YYYY-MM-DD 格式（例如 2026-12-16），模板预设开始日期为导出当天、结束日期为一年后；点击单元格直接修改即可，结束日期不能早于开始日期。", "", "", ""},
 		{"问：状态怎么填？", "答：点击“状态”单元格可从下拉列表选择“维保中 / 已续保 / 已下架”，留空默认“维保中”。", "", "", ""},
 		{"问：维保金额怎么填？", "答：在“第1次维保金额、第2次维保金额、第3次维保金额”列填数字（元），不需要写“元”，最多两位小数。需要更多次时可在右侧继续新增“第4次维保金额”等列。", "", "", ""},
 		{"问：SN 可以重复吗？", "答：同一项目下 SN 不能重复；不同项目可以各有自己的 SN。建议每台单采设备也使用唯一 SN。", "", "", "", ""},
 		{"问：导入失败怎么办？", "答：系统会提示失败行号和原因，改正后可以重新导入；已成功导入的行如果再次导入会因 SN 重复而提示失败，可先删除表中已成功的行再补导失败的设备。", "", "", "", ""},
 		{"问：金额、负责人、合同号这些列可以删掉吗？", "答：建议保留所有表头。不想填的列留空即可；不要删除或修改第 3 行表头文字，否则系统可能无法识别。", "", "", "", ""},
+		{"问：模板预设的厂商、型号和时间要改吗？", "答：厂商、型号默认 H3C，维保开始默认导出当天，结束默认一年后，只是方便直接修改；请按实际设备调整，SN 等项目必填信息需自行填写。", "", "", ""},
 		{"三、每一列怎么填", "", "", "", ""},
 		{"列名", "是否必填", "填写要求", "填写示例", "常见问题 / 说明"},
 	}
@@ -216,14 +243,14 @@ func WriteDeviceTemplate(w io.Writer) error {
 	_ = f.MergeCell(guideSheet, "A1", "E1")
 	_ = f.SetCellStyle(guideSheet, "A1", "E1", titleStyle)
 	_ = f.SetRowHeight(guideSheet, 1, 30)
-	sectionRows := []int{2, 6, 14}
+	sectionRows := []int{2, 6, 15}
 	for _, r := range sectionRows {
 		_ = f.MergeCell(guideSheet, fmt.Sprintf("A%d", r), fmt.Sprintf("E%d", r))
 		_ = f.SetCellStyle(guideSheet, fmt.Sprintf("A%d", r), fmt.Sprintf("E%d", r), sectionStyle)
 		_ = f.SetRowHeight(guideSheet, r, 22)
 	}
 	// Merge the long FAQ answer cells across B:E so they are readable.
-	for _, r := range []int{7, 8, 9, 10, 11, 12, 13} {
+	for _, r := range []int{7, 8, 9, 10, 11, 12, 13, 14} {
 		_ = f.SetCellStyle(guideSheet, fmt.Sprintf("A%d", r), fmt.Sprintf("A%d", r), labelStyle)
 		_ = f.MergeCell(guideSheet, fmt.Sprintf("B%d", r), fmt.Sprintf("E%d", r))
 		_ = f.SetCellStyle(guideSheet, fmt.Sprintf("B%d", r), fmt.Sprintf("E%d", r), bodyStyle)

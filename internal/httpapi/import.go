@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xuri/excelize/v2"
 	"maintenance-reminder/internal/importexport"
@@ -42,7 +43,7 @@ func failUpload(w http.ResponseWriter, err error) {
 func (s *Server) deviceTemplate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", "attachment; filename=devices-template.xlsx")
-	if e := importexport.WriteDeviceTemplate(w); e != nil {
+	if e := importexport.WriteDeviceTemplate(w, time.Now().In(mustLocation(s.timezone()))); e != nil {
 		errorResponse(w, e)
 	}
 }

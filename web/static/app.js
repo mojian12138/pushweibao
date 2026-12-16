@@ -96,7 +96,7 @@ async function deviceModal(d={}){
   wrap.innerHTML=`<section class="modal modal-wide device-modal">
     <h2>${d.id?'编辑设备':'新增设备'}</h2>
     <form class="form-grid" id="deviceForm">
-      <label class="span-2">所属项目（留空为单采设备）<input name="project_name" list="projectOptions" value="${esc(d.project||'')}" placeholder="选择已有项目或输入新项目名；单独采购的设备留空即可"><datalist id="projectOptions">${ps.map(p=>`<option value="${esc(p.name)}"></option>`).join('')}</datalist></label>
+      <label class="span-2">所属项目（留空为单采设备）<input name="project_name" list="projectOptions" value="${esc(d.project||'')}" placeholder="选择已有项目或输入新项目名；单独采购的设备留空即可"><datalist id="projectOptions">${ps.data.map(p=>`<option value="${esc(p.name)}"></option>`).join('')}</datalist></label>
       <label>厂商<input name="vendor" value="${esc(d.vendor||'')}" required></label>
       <label>型号<input name="model" value="${esc(d.model||'')}" required></label>
       <label>SN<input name="serial_number" value="${esc(d.serial_number||'')}" required></label>
