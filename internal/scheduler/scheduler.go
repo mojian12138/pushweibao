@@ -332,6 +332,17 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 			// The per-device reminders. A device that reached one of the
 			// offsets today is reminded; a scan that skipped a day reminds
 			// every device that crossed an offset since the last scan.
+			// A concrete schedule decides the time of day; without one the
+			// legacy first-scan-of-the-day trigger stays.
+			if strings.TrimSpace(x.CronExpr) != "" {
+				sched, e := cron.Parse(x.CronExpr)
+				if e != nil {
+					return fmt.Errorf("策略 %s 的 cron 表达式无效: %w", x.Name, e)
+				}
+				if !sched.Matches(now) {
+					continue
+				}
+			}
 			type milestoneHit struct {
 				d      device
 				days   int
@@ -370,6 +381,18 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 		case "cycle":
 			if x.Interval < 1 {
 				continue
+			}
+			// A cycle strategy may also carry an explicit schedule; when it
+			// does, the interval is checked only at the minutes the schedule
+			// names. An empty schedule keeps the legacy scan trigger.
+			if strings.TrimSpace(x.CronExpr) != "" {
+				sched, e := cron.Parse(x.CronExpr)
+				if e != nil {
+					return fmt.Errorf("策略 %s 的 cron 表达式无效: %w", x.Name, e)
+				}
+				if !sched.Matches(now) {
+					continue
+				}
 			}
 			for _, d := range applicableDevices(x.ID) {
 				days, e := remaining(d.End, today)

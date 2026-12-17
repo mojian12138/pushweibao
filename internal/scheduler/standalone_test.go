@@ -13,7 +13,7 @@ func TestScanQueuesMilestoneForStandaloneDevice(t *testing.T) {
 	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=0`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets='[10]',recipients='["admin"]',template='{{project}}|{{vendor}}|{{model}}|{{sn}}|剩余{{days}}天',title_template='' WHERE name='默认里程碑提醒'`); err != nil {
+	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets='[10]',recipients='["admin"]',template='{{project}}|{{vendor}}|{{model}}|{{sn}}|剩余{{days}}天',title_template='',cron_expr='' WHERE name='默认里程碑提醒'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.DB.Exec(`INSERT INTO users(username,password_hash,role,active) VALUES('admin','x','admin',1)`); err != nil {

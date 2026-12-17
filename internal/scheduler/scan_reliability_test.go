@@ -16,7 +16,7 @@ func TestScanCatchesUpMilestonesOnceAndHonorsDeviceOverride(t *testing.T) {
 	if err := s.DB.QueryRow(`SELECT id FROM strategies WHERE name='默认里程碑提醒'`).Scan(&firstID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets='[10]',recipients='["admin"]' WHERE id=?`, firstID); err != nil {
+	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets='[10]',recipients='["admin"]',cron_expr='' WHERE id=?`, firstID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.DB.Exec(`INSERT INTO users(username,password_hash,role,active) VALUES('admin','x','admin',1)`); err != nil {
@@ -77,7 +77,7 @@ func TestScanQueuesMilestoneWhenFirstRunningOnExactNode(t *testing.T) {
 	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=0`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets='[10]',recipients='["admin"]' WHERE name='默认里程碑提醒'`); err != nil {
+	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets='[10]',recipients='["admin"]',cron_expr='' WHERE name='默认里程碑提醒'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.DB.Exec(`INSERT INTO users(username,password_hash,role,active) VALUES('admin','x','admin',1)`); err != nil {

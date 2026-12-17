@@ -223,3 +223,68 @@ func TestStrategyKeepsItsTriggerWithAForeignTemplate(t *testing.T) {
 		t.Errorf("the template is not shown: %v", found["template_name"])
 	}
 }
+
+// TestDefaultStrategiesExposeAnExplicitSchedule checks that the strategy
+// listed to the interface already carries the morning schedule of migration
+// 009, so the default milestone dialog opens with time controls filled in
+// instead of a silent first-scan-of-day trigger.
+func TestDefaultStrategiesExposeAnExplicitSchedule(t *testing.T) {
+	server, _ := newTestServer(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+
+	status, out := do(t, server, cookie, csrf, http.MethodGet, "/api/strategies", nil)
+	if status != 200 {
+		t.Fatalf("list status %d: %v", status, out)
+	}
+	want := map[string][2]string{
+		"默认里程碑提醒": {"0 9 * * *", "每天 09:00"},
+		"月度汇总":   {"0 9 1 * *", "每月 1 日 09:00"},
+	}
+	for _, item := range out["data"].([]any) {
+		x := item.(map[string]any)
+		name, _ := x["name"].(string)
+		w, ok := want[name]
+		if !ok {
+			continue
+		}
+		if x["cron_expr"] != w[0] {
+			t.Errorf("%s cron_expr = %v, want %s", name, x["cron_expr"], w[0])
+		}
+		if x["cron_describe"] != w[1] {
+			t.Errorf("%s cron_describe = %v, want %s", name, x["cron_describe"], w[1])
+		}
+		delete(want, name)
+	}
+	if len(want) != 0 {
+		t.Errorf("default strategies missing from the list: %v", want)
+	}
+}
+
+// TestCronDescribeReturnsPlainWordsAndNextFire checks the response the
+// strategy dialog shows under 什么时候推: the schedule in plain words and
+// the next fire time down to the minute.
+func TestCronDescribeReturnsPlainWordsAndNextFire(t *testing.T) {
+	server, _ := newTestServer(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+
+	status, out := do(t, server, cookie, csrf, http.MethodPost, "/api/cron-describe", map[string]any{"expr": "0 9 1 * *"})
+	if status != 200 {
+		t.Fatalf("describe status %d: %v", status, out)
+	}
+	data := out["data"].(map[string]any)
+	if data["describe"] != "每月 1 日 09:00" {
+		t.Errorf("describe = %v", data["describe"])
+	}
+	next, _ := data["next"].(string)
+	if len(next) != len("2006-01-02 15:04") || !strings.HasSuffix(next, " 09:00") {
+		t.Errorf("next fire = %q, want a minute-precision time at 09:00", next)
+	}
+
+	status, out = do(t, server, cookie, csrf, http.MethodPost, "/api/cron-describe", map[string]any{"expr": "0 8 * * 2"})
+	if status != 200 {
+		t.Fatalf("describe weekly status %d: %v", status, out)
+	}
+	if got := out["data"].(map[string]any)["describe"]; got != "每周二 08:00" {
+		t.Errorf("weekly describe = %v, want 每周二 08:00", got)
+	}
+}

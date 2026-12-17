@@ -193,3 +193,31 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/
 - 覆盖率变化：`internal/httpapi` 63.7% → 64.4%；其余包与上一阶段持平。
 - 前端仍仅做静态标记检查（标记存在、重复输入框标记已移除），未引入 Node/浏览器运行时；本机未安装 Node，未执行 JS 引擎语法检查。
 - 验证强度边界同 `docs/INVARIANTS.md`：导入合并安全性与负责人优先级为单元/集成测试 + 书面论证，不是形式化证明。
+
+---
+
+## 6. 后续阶段：默认策略定时化与策略编辑界面统一
+
+验证日期：2026-12-17。基线提交：`bda934e`。本阶段修复默认里程碑策略午夜自动推送并统一策略编辑界面；新增迁移 009，未改动其余表结构。
+
+### 改动摘要
+
+1. **默认策略补齐明确时间**：新增迁移 `internal/db/migrations/009_strategy_schedules.sql`。对空 `cron_expr` 的里程碑策略补 `0 9 * * *`，月度策略按月内已有 `monthly_day` 补 `0 9 <day> * *`；周期循环策略保持空表达式沿用间隔触发。内置「默认里程碑提醒」因此默认每天 09:00 而非午夜后首次扫描触发，「月度汇总」默认每月 1 日 09:00。
+2. **调度器统一遵守显式计划**：`Scan` 的里程碑单设备路径与周期循环路径新增非空 `cron_expr` 匹配判断；窗口合并路径与月度汇总路径原已匹配。空表达式保留旧版首次扫描兼容语义。
+3. **策略编辑界面统一**：`web/static/notifications.js` 中所有策略（默认、新增、编辑）使用同一表单与同一组「什么时候推」选项（每月定时推送、每周定时推送、每天定时推送、自定义 Cron、周期循环提醒），移除无时间的窗口模式；新增策略及无时间旧策略默认落到具体定时计划（每月 1 日 09:00），提示行显示「推送时间：…，下次 …」。提醒档位与汇总范围统一收进「更多选项」。推什么内容仍可选任意模板，保存时按所选模板类型决定渲染布局、按所选计划决定触发时间。
+4. **Cron 说明补全**：`cron.Describe` 对任意单时刻的每天/每周/每月计划输出中文说明，不再只识别少数预设。
+5. **测试补充**：新增 `TestDefaultStrategiesGetExplicitMorningSchedules`、`TestDefaultMilestoneDoesNotFireAtMidnight`、`TestLegacyEmptyScheduleStillFiresOnFirstScan`、`TestCycleStrategyHonorsExplicitCronSchedule`、`TestPerDeviceMilestoneHonorsExplicitCronSchedule`、`TestDefaultStrategiesExposeAnExplicitSchedule`、`TestCronDescribeReturnsPlainWordsAndNextFire`、`TestStrategyEditorIsUnifiedAndShowsTheSchedule`；更新受迁移 009 影响的旧调度测试夹具（显式清空 `cron_expr` 以模拟旧版无时间策略）。测试函数总数 208 → 216。
+
+### 验证结果
+
+```sh
+go test ./... -count=1 -cover
+go vet ./...
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
+```
+
+- 全部测试通过；`go vet ./...` 无输出；静态二进制构建成功。
+- 覆盖率变化：`internal/httpapi` 64.4% → 64.6%，`internal/scheduler` 80.9% → 81.2%，`internal/cron` 88.7% → 91.2%；`internal/db` 保持 74.3%，其余包持平。
+- 服务已重启并监听 `0.0.0.0:20000`。迁移 009 已在现有 `maintenance.db` 生效：登录与策略列表冒烟显示「默认里程碑提醒」`cron_expr='0 9 * * *'` / 「每天 09:00」，「月度汇总」`cron_expr='0 9 1 * *'` / 「每月 1 日 09:00」；`/api/cron-describe` 对 `0 9 1 * *` 返回 `describe='每月 1 日 09:00'`、`next='2027-01-01 09:00'`；内嵌 `notifications.js` 已含统一编辑界面标记且无 `window` 模式标记。原库设备数据保留（现有 8 台设备）。
+- 前端仍仅做静态标记检查，本机未安装 Node，未执行 JS 引擎语法检查或真实浏览器交互。
+- 验证强度边界同 `docs/INVARIANTS.md`：定时行为由调度扫描单元/集成测试与迁移测试覆盖，未做真实挂钟跨午夜长跑或形式化证明。

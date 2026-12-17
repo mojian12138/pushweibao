@@ -123,6 +123,18 @@ func TestDescribeNamesTheSchedule(t *testing.T) {
 	if got := Describe("*/5 * * * *"); got != "*/5 * * * *" {
 		t.Errorf("describe = %q", got)
 	}
+	// Every visual mode of the strategy editor reads in plain words, not
+	// only the presets listed above.
+	for expr, want := range map[string]string{
+		"0 8 * * *":   "每天 08:00",
+		"30 7 * * 2":  "每周二 07:30",
+		"15 18 * * 0": "每周日 18:15",
+		"45 6 15 * *": "每月 15 日 06:45",
+	} {
+		if got := Describe(expr); got != want {
+			t.Errorf("Describe(%q) = %q, want %q", expr, got, want)
+		}
+	}
 }
 
 // TestParseSingleValueWithStep checks that "5/15" means starting at the

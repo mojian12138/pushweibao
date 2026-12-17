@@ -144,7 +144,7 @@ function parseCronToUI(expr){
   const[m,h,d,mo,w]=fields;
   const single=v=>!/[*\/,-]/.test(v);
   if(mo==='*'&&d==='*'&&w==='*'&&single(m)&&single(h))return{mode:'daily',minute:m,hour:h};
-  if(mo==='*'&&d==='*'&&single(m)&&single(h)&&single(w))return{mode:'weekly',minute:m,hour:h,weekday:Number(w)};
+  if(mo==='*'&&d==='*'&&single(m)&&single(h)&&single(w))return{mode:'weekly',minute:m,hour:h,weekday:Number(w)%7};
   if(mo==='*'&&w==='*'&&single(m)&&single(h)&&single(d))return{mode:'monthly',minute:m,hour:h,day:Number(d)};
   return{mode:'custom',expr:expr};
 }
@@ -180,14 +180,16 @@ function uiToCron(mode,formOrValues){
   return String(value('cron_expr')||'');
 }
 
-// initialTriggerMode decides which visual mode an edited strategy opens
-// with. A monthly strategy of an earlier release has no expression yet; it
-// opens as a monthly schedule on its day, at the first check of the day.
+// initialTriggerMode decides which visual mode a strategy opens with.
+// Every strategy opens in the same builder. A new strategy starts on a
+// concrete monthly schedule (day 1 at 09:00), and a strategy stored by an
+// older release without an expression opens the same way instead of
+// falling back to a silent first-scan-of-the-day trigger. Only a cycle
+// strategy without an expression keeps its interval trigger.
 function initialTriggerMode(x){
-  if(x.type==='cycle')return'cycle';
-  const cron=(x.cron_expr||'').trim();
-  if(cron)return parseCronToUI(cron).mode;
-  return x.type==='milestone'?'window':'monthly';
+  if((x.cron_expr||'').trim())return parseCronToUI(x.cron_expr.trim()).mode;
+  if(x.id&&x.type==='cycle')return'cycle';
+  return'monthly';
 }
 
 // strategyEditorModal opens the editor of a strategy: the trigger as a
@@ -196,28 +198,32 @@ function initialTriggerMode(x){
 async function strategyEditorModal(x={}){
   const [templates,tokens]=await Promise.all([(await api('/push-templates')).data,(await api('/push-tokens')).data]);
   const type=x.type||'milestone';
-  // Every template can be sent by every strategy: the trigger decides when
-  // the message goes out, the template decides the words. The list is
-  // grouped by the kind a template was written for, so the choice stays
-  // readable without hiding anything.
+  // Every strategy — the built-in default, a new one and the ones already
+  // stored — opens this same form with the same choices. The only choice
+  // that changes is what content to send.
   const kindLabel=k=>k==='milestone'?'到期提醒':k==='monthly'?'汇总提醒':'周期循环';
   const templateGroups=['milestone','monthly','cycle'].map(k=>({
     label:kindLabel(k),
     items:templates.filter(t=>t.kind===k),
   })).filter(g=>g.items.length);
-  const templateOptions=templateGroups.map(g=>`<optgroup label="${g.label}">${g.items.map(t=>`<option value="${t.id}" ${Number(x.template_id||0)===Number(t.id)?'selected':''}>${esc(t.name)}</option>`).join('')}</optgroup>`).join('');
+  // A strategy saved before templates were bound has no template_id yet.
+  // Preselect the built-in template of its own kind instead of the first
+  // row, so opening the default monthly strategy does not quietly point it
+  // at the milestone template.
+  const defaultTemplate=templates.find(t=>x.template_id&&Number(t.id)===Number(x.template_id))||templates.find(t=>t.kind===type)||templates[0];
+  const selectedTemplateId=defaultTemplate?Number(defaultTemplate.id):0;
+  const templateOptions=templateGroups.map(g=>`<optgroup label="${g.label}">${g.items.map(t=>`<option value="${t.id}" ${selectedTemplateId===Number(t.id)?'selected':''}>${esc(t.name)}</option>`).join('')}</optgroup>`).join('');
   const mode0=initialTriggerMode(x);
   const parsed=parseCronToUI((x.cron_expr||'').trim());
   const offsets0=(x.offsets&&x.offsets.length)?x.offsets.join(','):'90,60,30,7,0';
   const wrap=document.createElement('div');
   wrap.className='modal-backdrop';
   const modeOptions=[
-    ...(type==='milestone'?[['window','设备进入提醒窗口时推送']]:[]),
-    ['daily','每天定时推送'],
-    ['weekly','每周定时推送'],
     ['monthly','每月定时推送'],
+    ['weekly','每周定时推送'],
+    ['daily','每天定时推送'],
     ['custom','自定义计划（Cron 表达式）'],
-    ...(type==='cycle'?[['cycle','周期循环提醒']]:[]),
+    ['cycle','周期循环提醒'],
   ];
   wrap.innerHTML=`<section class="modal">
     <h2>${x.id?'编辑策略':'新增策略'}</h2>
@@ -225,7 +231,6 @@ async function strategyEditorModal(x={}){
       <label>策略名称<input name="name" required value="${esc(x.name||'')}"></label>
       <label>什么时候推<select name="trigger_mode">${modeOptions.map(([v,l])=>`<option value="${v}" ${mode0===v?'selected':''}>${l}</option>`).join('')}</select></label>
       <div class="trigger-fields span-2">
-        <label class="tf tf-window">提醒节点（设备剩余多少天时提醒，逗号分隔）<input name="offsets_text" value="${esc(offsets0)}"></label>
         <label class="tf tf-daily">推送时间（小时与分钟）<span class="time-pair"><select name="daily_hour">${picked(hourOptions(),parsed.mode==='daily'?parsed.hour:'9')}</select><select name="daily_min">${picked(minuteOptions(),parsed.mode==='daily'?parsed.minute:'0')}</select></span></label>
         <div class="tf tf-weekly tf-pair">
           <label>星期<select name="weekly_day">${WEEKDAYS.map(([v,l])=>`<option value="${v}" ${(parsed.mode==='weekly'?parsed.weekday:1)===v?'selected':''}>${l}</option>`).join('')}</select></label>
@@ -248,11 +253,12 @@ async function strategyEditorModal(x={}){
       <label>推什么内容<select name="template_id">${templateOptions}</select><span class="muted">所有模板都可选；触发方式决定什么时候发，模板决定发什么内容。</span></label>
       <div class="template-preview-box"><p class="muted">正在生成示例…</p></div>
       <details class="span-2 more-options">
-        <summary>更多选项（启用状态、接收人、推送渠道、汇总范围）</summary>
+        <summary>更多选项（启用状态、接收人、推送渠道、提醒范围和汇总范围）</summary>
         <label>启用<select name="enabled"><option value="true" ${x.enabled!==false?'selected':''}>启用</option><option value="false" ${x.enabled===false?'selected':''}>停用</option></select></label>
         <label>接收账号（逗号分隔，留空＝全部账号）<input name="recipients_text" value="${esc((x.recipients||[]).join(','))}"></label>
         <label>推送渠道<select name="token_id"><option value="0">默认推送渠道</option>${tokens.map(t=>`<option value="${t.id}" ${Number(x.token_id||0)===Number(t.id)?'selected':''}>${esc(t.name)}</option>`).join('')}</select></label>
-        <label class="opt-horizon">汇总范围（未来多少天以内的设备）<input type="number" name="horizon_days" min="1" value="${x.horizon_days||90}"></label>
+        <label>提醒档位（设备剩余多少天时进入提醒范围，逗号分隔）<input name="offsets_text" value="${esc(offsets0)}"></label>
+        <label>汇总范围（未来多少天以内的设备）<input type="number" name="horizon_days" min="1" value="${x.horizon_days||90}"></label>
       </details>
       <div class="error" hidden></div>
       <div class="actions">
@@ -272,22 +278,16 @@ async function strategyEditorModal(x={}){
   const refreshTrigger=async()=>{
     const mode=form.elements.trigger_mode.value;
     wrap.querySelectorAll('.tf').forEach(el=>el.hidden=!el.classList.contains('tf-'+mode));
-    wrap.querySelector('.opt-horizon').hidden=type!=='monthly';
-    wrap.querySelector('.tf-window').hidden=!(type==='milestone'&&mode==='window');
-    wrap.querySelector('.tf-cycle').hidden=type!=='cycle';
     const hint=wrap.querySelector('.trigger-hint');
-    if(mode==='window'){
-      hint.textContent='每天检查一次：设备剩余天数落进哪个节点，就按哪一档推送该档内的全部设备。';
-      return;
-    }
     if(mode==='cycle'){
+      triggerRequest++;
       hint.textContent=`到期前 ${form.elements.cycle_threshold.value} 天内，每 ${form.elements.cycle_interval.value} 天提醒一次。`;
       return;
     }
     const expr=mode==='custom'?String(form.elements.cron_expr.value||'').trim():uiToCron(mode,form.elements);
     if(!expr){hint.textContent='请选择具体时间';return;}
     const request=++triggerRequest;
-    hint.textContent=`已选计划：${mode==='custom'?expr:humanSchedule(mode,form.elements)}；正在确认下次推送时间…`;
+    hint.textContent=`推送时间：${mode==='custom'?expr:humanSchedule(mode,form.elements)}；正在确认下次推送时间…`;
     try{
       const r=await api('/cron-describe',{method:'POST',body:JSON.stringify({expr})});
       if(request!==triggerRequest)return;
@@ -310,7 +310,7 @@ async function strategyEditorModal(x={}){
     if(!t){box.innerHTML='<p class="muted">暂无模板，请先在“推送模板”里新增一份</p>';return;}
     box.innerHTML='<p class="muted">正在生成示例…</p>';
     try{
-      const r=await api('/preview/strategy',{method:'POST',body:JSON.stringify({kind:type,mode:'sample',title:t.title_template,content:t.body_template,item:t.item_template,format:t.format})});
+      const r=await api('/preview/strategy',{method:'POST',body:JSON.stringify({kind:t.kind||type,mode:'sample',title:t.title_template,content:t.body_template,item:t.item_template,format:t.format})});
       const d=r.data;
       box.innerHTML=(d.title?`<div class="preview-title">${esc(d.title)}</div>`:'')+`<div class="preview-content preview-html">${d.html||esc(d.content||'')}</div>`;
     }catch(e){
@@ -326,26 +326,23 @@ async function strategyEditorModal(x={}){
     const mode=form.elements.trigger_mode.value;
     const t=templates.find(t=>t.id===Number(form.elements.template_id.value||0));
     let cronExpr='';
-    let offsets=[];
     let cycleThreshold=0,cycleInterval=0;
-    if(mode==='window'){
-      offsets=(form.elements.offsets_text.value||'').split(',').map(s=>Number(s.trim())).filter(Number.isFinite);
-      if(!offsets.length){offsets=[90,60,30,7,0];}
-    }else if(mode==='daily'||mode==='weekly'||mode==='monthly'){
+    if(mode==='daily'||mode==='weekly'||mode==='monthly'){
       cronExpr=uiToCron(mode,form.elements);
-      offsets=(form.elements.offsets_text.value||'').split(',').map(s=>Number(s.trim())).filter(Number.isFinite);
     }else if(mode==='custom'){
       cronExpr=(form.elements.cron_expr.value||'').trim();
-      offsets=(form.elements.offsets_text.value||'').split(',').map(s=>Number(s.trim())).filter(Number.isFinite);
     }else if(mode==='cycle'){
       cycleThreshold=Number(form.elements.cycle_threshold.value||30);
       cycleInterval=Number(form.elements.cycle_interval.value||7);
     }
+    const offsets=(form.elements.offsets_text.value||'').split(',').map(s=>Number(s.trim())).filter(Number.isFinite);
+    // The content decides how the message is laid out (a window list, a
+    // summary or a single-device reminder); the schedule decides when it
+    // fires. Both are chosen on the same form for every strategy.
+    const effectiveType=mode==='cycle'?'cycle':(t?.kind||type);
     const v={
       name:form.elements.name.value,
-      // The trigger type stays the one of the strategy: the chosen
-      // template only supplies the words, whatever kind it was written for.
-      type:type,
+      type:effectiveType,
       enabled:form.elements.enabled.value==='true',
       template_id:Number(form.elements.template_id.value||0),
       cron_expr:cronExpr,

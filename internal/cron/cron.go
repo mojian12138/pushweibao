@@ -306,11 +306,24 @@ func Describe(expr string) string {
 	if err != nil {
 		return expr
 	}
-	if s.minute.len() == 1 && s.hour.len() == 1 && s.day.len() == 31 && s.month.len() == 12 && s.weekday.len() == 7 {
-		return fmt.Sprintf("每天 %02d:%02d", only(s.hour), only(s.minute))
-	}
-	if s.minute.len() == 1 && s.hour.len() == 1 && s.month.len() == 12 && s.weekday.len() == 7 {
-		return fmt.Sprintf("每月 %d 日 %02d:%02d", only(s.day), only(s.hour), only(s.minute))
+	if s.minute.len() == 1 && s.hour.len() == 1 && s.month.len() == 12 {
+		clock := fmt.Sprintf("%02d:%02d", only(s.hour), only(s.minute))
+		if s.day.len() == 31 && s.weekday.len() == 7 {
+			return "每天 " + clock
+		}
+		if s.day.len() == 31 && s.weekday.len() == 1 {
+			names := []string{"周日", "周一", "周二", "周三", "周四", "周五", "周六"}
+			day := only(s.weekday)
+			if day == 7 {
+				day = 0
+			}
+			if day >= 0 && day < len(names) {
+				return "每" + names[day] + " " + clock
+			}
+		}
+		if s.weekday.len() == 7 && s.day.len() == 1 {
+			return fmt.Sprintf("每月 %d 日 %s", only(s.day), clock)
+		}
 	}
 	return expr
 }

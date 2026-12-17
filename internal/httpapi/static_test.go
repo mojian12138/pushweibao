@@ -174,6 +174,47 @@ func TestScheduleControlsReadTheirValues(t *testing.T) {
 	}
 }
 
+// TestStrategyEditorIsUnifiedAndShowsTheSchedule guards the strategy dialog:
+// the default, new and edited strategies share one form with the same
+// schedule choices and content picker, and the dialog shows the plain
+// schedule together with its next fire time. The silent window mode that
+// fired the default milestone at midnight must not come back.
+func TestStrategyEditorIsUnifiedAndShowsTheSchedule(t *testing.T) {
+	server, _ := newTestServer(t)
+	res, err := http.Get(server.URL + "/static/notifications.js")
+	if err != nil {
+		t.Fatalf("fetch notifications.js: %v", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read notifications.js: %v", err)
+	}
+	js := string(body)
+	for _, marker := range []string{
+		`'每月定时推送'`, `'每周定时推送'`, `'每天定时推送'`,
+		`'自定义计划（Cron 表达式）'`, `'周期循环提醒'`,
+		`name="template_id"`, `name="trigger_mode"`,
+		`name="monthly_day2"`, `name="monthly_hour"`, `name="monthly_min"`,
+		`推送时间：${r.data.describe}，下次 ${r.data.next}`,
+		`function initialTriggerMode`, `return'monthly'`,
+	} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("notifications.js is missing %q", marker)
+		}
+	}
+	for _, forbidden := range []string{`['window'`, `tf-window`, `x.type==='milestone'?'window'`} {
+		if strings.Contains(js, forbidden) {
+			t.Errorf("notifications.js still has the time-less window mode %q", forbidden)
+		}
+	}
+	// The mode list is identical for every strategy: no mode is spliced in
+	// only for one type.
+	if strings.Contains(js, `...(type==='milestone'`) || strings.Contains(js, `...(type==='cycle'`) {
+		t.Error("notifications.js still varies the trigger modes by strategy type")
+	}
+}
+
 // TestBackupAnswersWithADownloadName checks the header the page reads, so the
 // saved file keeps its date instead of a path fragment.
 func TestBackupAnswersWithADownloadName(t *testing.T) {

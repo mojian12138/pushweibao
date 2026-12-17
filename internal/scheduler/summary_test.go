@@ -21,7 +21,7 @@ func seedStrategy(t *testing.T, s *Scheduler, offsets string, body string) int64
 	if err := s.DB.QueryRow(`SELECT id FROM strategies WHERE type='milestone' ORDER BY id LIMIT 1`).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets=?,template=?,title_template='',item_template='',format=? WHERE id=?`, offsets, body, template.FormatMarkdown, id); err != nil {
+	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,offsets=?,template=?,title_template='',item_template='',format=?,cron_expr='' WHERE id=?`, offsets, body, template.FormatMarkdown, id); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -189,7 +189,7 @@ func TestMonthlyScanOrdersTheDevicesByUrgency(t *testing.T) {
 	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=0`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,monthly_day=1,horizon_days=90,format=?,template=?,title_template='',item_template='' WHERE type='monthly'`, template.FormatMarkdown,
+	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,monthly_day=1,horizon_days=90,format=?,template=?,title_template='',item_template='',cron_expr='' WHERE type='monthly'`, template.FormatMarkdown,
 		"## 📅 {{month}} 维保到期汇总\n\n{{upcoming_section}}\n\n{{expired_section}}"); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestMonthlyScanSkipsAnEmptySummary(t *testing.T) {
 	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=0`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,monthly_day=1,horizon_days=90 WHERE type='monthly'`); err != nil {
+	if _, err := s.DB.Exec(`UPDATE strategies SET enabled=1,monthly_day=1,horizon_days=90,cron_expr='' WHERE type='monthly'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Scan(context.Background()); err != nil {

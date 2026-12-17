@@ -74,6 +74,7 @@
 | C4 | 搜索上限按公历 400 年周期覆盖所有合法日程（含 2096 后 2104 的闰日）；永不匹配的日期（如 2 月 31 日）返回零值且不挂起 | `Next` | 机器可检验：`TestNextMatchesAndIsImmediateProperty`（2096→2104 闰日、2 月 31 日零值）、`TestEveryMacroRange`；书面论证：400 年周期覆盖闰年规则 |
 | C5 | 当"日"和"周"都受限时按 vixie cron 的 OR 语义，只有一天受限时按该字段 | `Matches`、`dayMatch` | 机器可检验：`TestMatches`、`TestNextAgreesWithMinuteByMinuteScan`；`FuzzParse` 对任意可解析表达式检查 `Next` 与 `Matches` 的一致性 |
 | C6 | 调度器周期执行不超过 1 分钟，并在挂钟分钟边界对齐，避免错过 `16:58` 等 cron 分钟 | `scanDelay`、`Scheduler.Run` | 机器可检验：`TestScanDelayAlignsToMinuteBoundary` |
+| C7 | `Describe` 对每日、每周、每月单时刻计划都返回中文说明（如「每天 08:00」「每周二 07:30」「每月 15 日 06:45」），复杂表达式原样返回；`/api/cron-describe` 同时返回分钟粒度的下一次触发时间 | `cron.Describe`、`cronDescribe` | 机器可检验：`TestDescribeNamesTheSchedule`、`TestCronDescribeReturnsPlainWordsAndNextFire` |
 
 ## 7. 调度、去重与提醒
 
@@ -85,6 +86,7 @@
 | S4 | `remaining(end, today)` 返回公历日差：到期日减今天，正数表示未来、负数表示已过期，任意合法日期对满足反对称性 | `remaining`（`internal/scheduler/scheduler.go`） | 属性测试：`TestRemainingDaysProperty`（闰年边界）；模糊测试：`FuzzRemaining`（`remaining(a,b) == -remaining(b,a)`） |
 | S5 | 收件人令牌选择顺序：账号绑定令牌 > 策略令牌 > 全局令牌；群组令牌使用 topic，同一收件人去重 | `targets`、`recipients` | 机器可检验：`TestTargetsPrefersAccountToken`、`TestTargetsFallsBackToStrategyToken`、`TestTargetsUseTopicForGroupTokens`、`TestTargetsDeduplicateGroupRecipients` |
 | S6 | 每条出站消息保留入队时的格式；投递按格式发送，超时/重试上限与推送加通道校验生效，推送错误码写入尝试记录 | `Deliver`、`deliverOne`、`push` | 机器可检验：`TestDeliverUsesTheFormatOfTheQueuedMessage`、`TestEnqueueKeepsTheFormatOfTheStrategy`、`TestDeliverStopsAtTheRetryLimit`、`TestDeliverRecordsThePushPlusCode`、`TestDeliverUsesConfiguredGlobalToken` |
+| S7 | 策略带非空 `cron_expr` 时，里程碑（窗口合并与单设备两条路径）、月度汇总和周期循环四条分支都只在 cron 匹配的分钟触发；空表达式保留旧版首次扫描兼容语义。内置默认策略由迁移 009 获得明确上午计划，默认里程碑不会在 00:00 触发 | `Scan` 各分支、`009_strategy_schedules.sql` | 机器可检验：`TestDefaultMilestoneDoesNotFireAtMidnight`、`TestLegacyEmptyScheduleStillFiresOnFirstScan`、`TestCycleStrategyHonorsExplicitCronSchedule`、`TestPerDeviceMilestoneHonorsExplicitCronSchedule`、`TestDefaultStrategiesGetExplicitMorningSchedules`；未覆盖真实挂钟跨日运行 |
 
 ## 8. 认证、CSRF、权限与设置
 
@@ -115,6 +117,7 @@
 | DB2 | 迁移 006 重建 `devices` 表时保留设备行、策略关联、出站消息关联，并保持外键级联/置空语义 | `006_device_costs_optional_project.sql`、`applyMigration` 的 `foreign-keys-off` 流程 | 机器可检验：`TestMigration006KeepsDevicesAndReferences` |
 | DB3 | SQLite 使用单连接（`MaxOpenConns(1)`）；任何持有未关闭 `rows` 或事务时不得再查询同一连接，否则会自锁 | `db.Open` 及各查询函数 | 有回归守护：`TestStrategyListWithBoundTemplateDoesNotDeadlock`；书面约定：列表查询先关闭 rows 再查金额；`Scan` 在事务前完成收件人查询，事务内只执行预编译写入 |
 | DB4 | 登录失败限流与首次启动配置/管理员初始化保持幂等或按预期限制 | `loginAllowed`、`cmd/maintenance-reminder` | 机器可检验：`TestPromptPasswordFailsAfterThreeAttempts`、`TestFirstRunWithoutCredentialsKeepsExistingAdmin`、`TestFirstRunWritesConfigAndSingleAdmin` |
+| DB5 | 迁移 009 给空 `cron_expr` 的里程碑/月度策略补上午计划：里程碑为 `0 9 * * *`，月度为该策略 `monthly_day` 当天 09:00；周期循环策略保持空表达式以使用间隔触发；迁移只执行一次并记录在 `schema_migrations` | `009_strategy_schedules.sql`、`migrate` | 机器可检验：`TestDefaultStrategiesGetExplicitMorningSchedules`、`TestDefaultMilestoneDoesNotFireAtMidnight`、`TestDefaultStrategiesExposeAnExplicitSchedule` |
 
 ## 11. 静态资源与前端
 
@@ -123,6 +126,7 @@
 | W1 | 内嵌 `app.js` 必须与后端接口字段同步；新增设备弹窗使用 `psRes.data`，项目信息与厂商选项标记存在；已有项目和新增项目模式均有项目信息展开/隐藏按钮且默认收起；设备信息区不含负责人/合同号重复输入框；列表负责人优先项目负责人 | `internal/httpapi/static_test.go` | 机器可检验：`TestStaticAssetsServeTheCurrentBuild`（守卫 `psRes.data`、`device-options`、`project_mode`、`toggleExistingProjectInfo`、`toggleNewProjectInfo`、`x.data.warnings` 等标记，并断言无 `name="owner"`/`name="contract_no"`）、`TestEditorAssetsAreServed`；前端仅静态标记检查，未执行真实浏览器交互 |
 | W2 | 时间选择使用小时/分钟下拉并通过控件 `.value` 读取；`picked()` 使用全局正则替换所有选项 | `web/static/notifications.js` | 机器可检验：`TestScheduleControlsReadTheirValues` |
 | W3 | 编辑器提供所有内置占位符按钮；页面按依赖顺序加载全部脚本 | `web/index.html`、`web/static/editor.js` | 机器可检验：`TestEditorAssetsAreServed`、`TestEditorOffersTheBuiltinMarkers` |
+| W4 | 所有策略编辑界面统一：同样的触发方式选项（每月/每周/每天/自定义 Cron/周期循环）与「推什么内容」模板选择；新增策略默认每月 1 日 09:00，编辑无时间旧策略也落到具体定时间表，不再存在无时间「窗口」模式；提示行显示「推送时间：…，下次 …」 | `web/static/notifications.js` | 机器可检验：`TestStrategyEditorIsUnifiedAndShowsTheSchedule`（静态标记守卫）；未执行真实浏览器交互 |
 
 ## 已知假设与验证边界
 
