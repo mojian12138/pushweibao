@@ -74,7 +74,7 @@ function statusBadge(x){
 function lastPushText(x){
   const p=x.last_push;
   if(!p)return '暂无推送记录';
-  return `${pushStatusLabel(p.status)}${p.at?' · '+notificationFormatTime(p.at):''}${p.recipient?' · 接收 '+p.recipient:''}${p.last_error?' · '+p.last_error:''}`;
+  return `${pushStatusLabel(p.status)}${p.trigger?' · '+p.trigger:''}${p.at?' · '+notificationFormatTime(p.at):''}${p.recipient?' · 接收 '+p.recipient:''}${p.last_error?' · '+p.last_error:''}`;
 }
 
 // strategies() is the notification page: a tab bar and both panels. The
@@ -256,7 +256,7 @@ async function strategies(){
         toast('切换状态失败：'+e.message,'error');
       }
     });
-    document.querySelectorAll('.test-strategy').forEach(b=>b.onclick=()=>strategyTestModal(xs.find(x=>Number(x.id)===Number(b.dataset.id))));
+    document.querySelectorAll('.test-strategy').forEach(b=>b.onclick=()=>strategyDirectTest(xs.find(x=>Number(x.id)===Number(b.dataset.id)),b));
     document.querySelectorAll('.reset-strategy').forEach(b=>b.onclick=()=>resetStrategyModal(xs.find(x=>Number(x.id)===Number(b.dataset.id))));
     document.querySelectorAll('.del-strategy').forEach(b=>b.onclick=async()=>{
       const x=xs.find(x=>Number(x.id)===Number(b.dataset.id));
@@ -910,7 +910,7 @@ async function strategyEditorModal(x={},opts={}){
   const testResultEl=wrap.querySelector('#draftTestResult');
   const draftTestBtn=wrap.querySelector('#draftTestBtn');
   const renderDraftTestResult=(ok,msg,data)=>{
-    testResultEl.innerHTML=`<div class="test-result ${ok?'ok':'fail'}">${esc(msg)}${data&&data.receiver?` · 实际接收：<b>${esc(data.receiver)}</b>（${esc(data.channel||'默认渠道')}）`:''}${data&&data.recipients_text?` · 策略接收账号：${esc(data.recipients_text)}`:''}${data&&data.msg_id?` · 流水号 ${esc(data.msg_id)}`:''}</div>`;
+    testResultEl.innerHTML=`<div class="test-result ${ok?'ok':'fail'}">${esc(msg)}${data&&data.receiver?` · 实际接收：<b>${esc(data.receiver)}</b>（${esc(data.channel||'默认渠道')}）`:''}${data&&data.recipients_text?` · 策略接收账号：${esc(data.recipients_text)}`:''}${data&&data.msg_id?` · 流水号 ${esc(data.msg_id)}`:''}${data&&data.recorded?` · 已写入该策略推送记录`:''}</div>`;
   };
   draftTestBtn.onclick=async()=>{
     draftTestBtn.disabled=true;const label=draftTestBtn.textContent;draftTestBtn.textContent='发送中…';
@@ -924,9 +924,10 @@ async function strategyEditorModal(x={},opts={}){
         content:previewData.content||'',name:form.elements.name.value||'未命名策略',
         token_id:Number(form.elements.token_id.value||0),recipients:JSON.stringify(targets),
         format:t?t.format:(previewData.format||'markdown'),
+        strategy_id:Number(x.id||0),
       });
       renderDraftTestResult(true,'测试推送已发送',r.data);
-      toast('测试推送已发送'+((r.data&&r.data.receiver)?`，实际接收：${r.data.receiver}`:''),'success');
+      toast('测试推送已发送'+((r.data&&r.data.receiver)?`，实际接收：${r.data.receiver}`:'')+((r.data&&r.data.recorded)?'，已写入推送记录':''),'success');
     }catch(e){
       renderDraftTestResult(false,'测试推送失败：'+e.message,null);
       toast('测试推送失败：'+e.message,'error');
@@ -1281,7 +1282,7 @@ async function strategyRecordsModal(x){
     bodyEl.innerHTML='<div class="loading" role="status">正在加载推送记录…</div>';
     try{
       const rows=(await api('/strategies/'+x.id+'/notifications')).data||[];
-      if(!rows.length){bodyEl.innerHTML=`<div class="empty state-box"><p>该策略还没有推送记录。</p><p class="muted small">策略触发并进入推送队列后，记录会显示在这里。</p></div>`;return}
+      if(!rows.length){bodyEl.innerHTML=`<div class="empty state-box"><p>该策略还没有推送记录。</p><p class="muted small">策略定时触发、主界面“测试推送”或编辑界面“测试当前内容”后，记录会显示在这里。</p></div>`;return}
       const statusBadgeClass=s=>s==='sent'?'ok':s==='failed'?'bad':s==='pending'?'warn':'';
       bodyEl.innerHTML=`<div class="table-wrap"><table class="records-table"><thead><tr><th>时间</th><th>状态</th><th>触发</th><th>接收人/渠道</th><th>标题</th><th>失败原因</th><th>操作</th></tr></thead><tbody>${rows.map(r=>`<tr>
         <td>${esc(notificationFormatTime(r.sent_at||r.created_at))}</td>

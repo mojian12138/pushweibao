@@ -293,7 +293,7 @@ func TestNotificationUXAssets(t *testing.T) {
 		t.Error("editor.js does not read the kind of the dialog from root._kind")
 	}
 	strategyEditor := fetch("strategy-editor.js")
-	for _, marker := range []string{`strategyTestResult`, `实际接收`, `recipients_text`, `window_count`} {
+	for _, marker := range []string{`strategyDirectTest`, `auto_render`, `实际接收`, `recipients_text`, `window_count`, `recorded`} {
 		if !strings.Contains(strategyEditor, marker) {
 			t.Errorf("strategy-editor.js is missing %q", marker)
 		}

@@ -249,3 +249,27 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/
 - 全部测试通过；`go vet ./...` 无输出；静态二进制构建成功。
 - 覆盖率：`internal/httpapi` 68.0%，`internal/db` 74.3%，`internal/scheduler` 81.2%，`internal/template` 84.6%，其余包与上一阶段持平。
 - 验证强度：后端接口、迁移、调度入队字段、测试推送目标字段为机器可检验的集成/单元测试；模板引用与重名、重置目标为集成测试 + 书面论证；前端为静态标记契约检查 + 人工代码审查，并临时使用本机模块缓存中的 Goja 解析器（未写入项目依赖，非 Node/CGO）对 7 个静态 JS 文件做语法解析，全部通过；未执行真实浏览器交互或 DOM/事件运行时测试，差异渲染、焦点锁定、防抖与移动端布局未做自动化验证。上述验证不构成形式化证明。
+
+
+---
+
+## 8. 策略测试推送直达与记录写入
+
+验证日期：2026-12-17。基线提交：`31bbe7c`。
+
+### 改动摘要
+
+1. **主界面「测试推送」直接发送**（`internal/httpapi/import.go`、`internal/httpapi/preview.go`、`web/static/strategy-editor.js`、`web/static/notifications.js`）：点击策略卡片的「测试推送」不再打开可编辑弹窗，而是 POST `/api/strategies/{id}/test`（`auto_render:true`）。服务端读取策略绑定的实时模板、格式、档位与范围，用 `buildStrategyPreview` 以真实设备渲染「如果触发了这个策略，真实会推送的消息」，发送后在 Toast 中显示实际接收令牌/渠道、接收账号、覆盖设备数和记录写入结果。预览渲染逻辑抽为 `buildStrategyPreview`，编辑器预览与自动测试共用同一实现。
+2. **测试推送写入策略记录**（`internal/httpapi/testtarget.go`、`import.go`）：新增 `recordTestPush`，把策略测试推送写入 `notification_outbox` 并关联 `strategy_id`，`trigger_point` 为 `测试推送`（主界面）或 `测试推送（编辑界面）`；成功记录 `status='sent'`、`sent_at`、`msg_id`，失败记录 `status='failed'`、`last_error`。编辑弹窗「测试当前内容」在已有策略上会携带 `strategy_id`，因此也出现在「查看推送记录」；新策略未保存前没有策略记录可关联，仅写系统日志。
+3. **测试补充**（`internal/httpapi/notification_ux_test.go`、`static_test.go`）：新增 `TestStrategyCardTestPushRendersRealMessageAndRecords`（自动渲染真实设备数据、写入记录、卡片最近推送更新）、`TestDraftStrategyTestPushRecordsAgainstExistingStrategy`、`TestFailedStrategyTestPushIsRecorded`；静态契约改为断言 `strategyDirectTest`、`auto_render`、`recorded`。
+
+### 验证结果
+
+```sh
+go test ./... -count=1
+go vet ./...
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
+```
+
+- 全部 Go 测试通过；`go vet ./...` 无输出；静态二进制构建并重启服务。
+- 验证强度：自动渲染、策略记录写入、草稿记录关联与失败记录为使用假推送端点的机器可检验集成测试；前端为静态标记契约检查、临时 Goja 语法解析通过（未写入项目依赖）与人工审查；未执行真实浏览器点击或真实 PushPlus 发送测试。上述验证不构成形式化证明。

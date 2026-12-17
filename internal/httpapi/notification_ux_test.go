@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"maintenance-reminder/internal/push"
 )
@@ -508,5 +509,232 @@ func TestPreviewReportsWindowCount(t *testing.T) {
 		t.Errorf("preview response has no window_count: %v", data)
 	} else if int(count.(float64)) != 1 {
 		t.Errorf("window_count = %v, want 1", count)
+	}
+}
+
+func TestStrategyCardTestPushRendersRealMessageAndRecords(t *testing.T) {
+	captured := &capturedRequest{}
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		captured.set(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"msg":"执行成功","data":"msg-auto-1"}`))
+	}))
+	defer fake.Close()
+	original := push.Endpoint
+	push.Endpoint = fake.URL
+	defer func() { push.Endpoint = original }()
+
+	server, _ := newTestServer(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+
+	_, out := do(t, server, cookie, csrf, http.MethodPost, "/api/projects", map[string]any{
+		"name": "自动渲染项目", "customer": "自动渲染客户",
+	})
+	if out["ok"] != true {
+		t.Fatalf("create project: %v", out)
+	}
+	projectID := int64(out["data"].(map[string]any)["id"].(float64))
+	end := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)).AddDate(0, 0, 10).Format("2006-01-02")
+	_, out = do(t, server, cookie, csrf, http.MethodPost, "/api/devices", map[string]any{
+		"project_id": projectID, "vendor": "华为", "model": "S5720", "serial_number": "SN-AUTO-1",
+		"maintenance_start": "2026-01-01", "maintenance_end": end, "status": "active",
+	})
+	if out["ok"] != true {
+		t.Fatalf("create device: %v", out)
+	}
+	_, out = do(t, server, cookie, csrf, http.MethodPost, "/api/push-tokens", map[string]any{
+		"name": "自动测试令牌", "kind": "user", "token": "secret-token", "channel": "wechat", "template": "txt", "enabled": true,
+	})
+	if out["ok"] != true {
+		t.Fatalf("create token: %v", out)
+	}
+	tokenID := int64(out["data"].(map[string]any)["id"].(float64))
+	_, out = do(t, server, cookie, csrf, http.MethodPost, "/api/push-templates", map[string]any{
+		"name": "自动测试模板", "kind": "milestone", "format": "txt",
+		"title_template": "设备 {{device}} 提醒",
+		"body_template":  "项目 {{project}} 设备 {{model}} SN {{sn}} 剩余 {{days}} 天",
+	})
+	if out["ok"] != true {
+		t.Fatalf("create template: %v", out)
+	}
+	templateID := int64(out["data"].(map[string]any)["id"].(float64))
+	_, out = do(t, server, cookie, csrf, http.MethodPost, "/api/strategies", map[string]any{
+		"name": "自动测试策略", "type": "milestone", "enabled": true, "template_id": templateID,
+		"offsets": []int{30}, "recipients": []string{"admin"}, "token_id": tokenID, "cron_expr": "0 9 * * *",
+	})
+	if out["ok"] != true {
+		t.Fatalf("create strategy: %v", out)
+	}
+	strategyID := int64(out["data"].(map[string]any)["id"].(float64))
+
+	// No title or content: the server renders the strategy's live template
+	// with the real devices, the same message a trigger would send.
+	status, out := do(t, server, cookie, csrf, http.MethodPost, "/api/strategies/"+itoa(strategyID)+"/test", map[string]any{})
+	if status != 200 {
+		t.Fatalf("auto-render test push status %d: %v", status, out)
+	}
+	data := out["data"].(map[string]any)
+	if data["sent"] != true || data["msg_id"] != "msg-auto-1" {
+		t.Errorf("unexpected test push result: %v", data)
+	}
+	if data["recorded"] != true || data["record_id"].(float64) <= 0 {
+		t.Errorf("test push was not recorded: %v", data)
+	}
+	if data["receiver"] != "自动测试令牌" || data["channel"] != "wechat" {
+		t.Errorf("receiver/channel = %v/%v", data["receiver"], data["channel"])
+	}
+	if data["window_count"].(float64) != 1 {
+		t.Errorf("window_count = %v, want 1", data["window_count"])
+	}
+	body, _ := captured.get()
+	content, _ := body["content"].(string)
+	title, _ := body["title"].(string)
+	if strings.Contains(content, "{{") || strings.Contains(title, "{{") {
+		t.Errorf("auto-rendered test message still has markers: %q / %q", title, content)
+	}
+	for _, want := range []string{"自动渲染项目", "S5720", "SN-AUTO-1"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("auto-rendered content %q missing %q", content, want)
+		}
+	}
+	if title != "设备 华为 S5720 提醒" {
+		t.Errorf("auto-rendered title = %q", title)
+	}
+
+	// The strategy's record dialog now lists the test push as sent.
+	status, out = do(t, server, cookie, csrf, http.MethodGet, "/api/strategies/"+itoa(strategyID)+"/notifications", nil)
+	if status != 200 {
+		t.Fatalf("strategy notifications status %d: %v", status, out)
+	}
+	rows, _ := out["data"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("strategy notifications = %v, want 1 test row", out["data"])
+	}
+	row := rows[0].(map[string]any)
+	if row["trigger"] != "测试推送" || row["status"] != "sent" || row["title"] != title || row["message"] != content {
+		t.Errorf("unexpected test record: %v", row)
+	}
+	if row["token_name"] != "自动测试令牌" || row["channel"] != "wechat" || row["msg_id"] != "msg-auto-1" {
+		t.Errorf("test record is missing delivery details: %v", row)
+	}
+	if int64(row["strategy_id"].(float64)) != strategyID {
+		t.Errorf("test record strategy_id = %v, want %d", row["strategy_id"], strategyID)
+	}
+
+	// The card's latest push now reflects the test push.
+	status, out = do(t, server, cookie, csrf, http.MethodGet, "/api/strategies", nil)
+	if status != 200 {
+		t.Fatalf("list strategies: %d %v", status, out)
+	}
+	found := false
+	for _, item := range out["data"].([]any) {
+		x := item.(map[string]any)
+		if int64(x["id"].(float64)) != strategyID {
+			continue
+		}
+		last, _ := x["last_push"].(map[string]any)
+		if last == nil || last["status"] != "sent" || last["trigger"] != "测试推送" {
+			t.Errorf("last_push = %v, want the test push", x["last_push"])
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("test strategy not found in list")
+	}
+}
+
+func TestDraftStrategyTestPushRecordsAgainstExistingStrategy(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"msg":"执行成功","data":"msg-draft-1"}`))
+	}))
+	defer fake.Close()
+	original := push.Endpoint
+	push.Endpoint = fake.URL
+	defer func() { push.Endpoint = original }()
+
+	server, _ := newTestServer(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+
+	_, out := do(t, server, cookie, csrf, http.MethodPost, "/api/push-tokens", map[string]any{
+		"name": "草稿测试令牌", "kind": "user", "token": "secret-token", "channel": "wechat", "template": "txt", "enabled": true,
+	})
+	tokenID := int64(out["data"].(map[string]any)["id"].(float64))
+	_, out = do(t, server, cookie, csrf, http.MethodPost, "/api/strategies", map[string]any{
+		"name": "草稿记录策略", "type": "milestone", "enabled": true, "recipients": []string{"admin"},
+	})
+	if out["ok"] != true {
+		t.Fatalf("create strategy: %v", out)
+	}
+	strategyID := int64(out["data"].(map[string]any)["id"].(float64))
+
+	status, out := do(t, server, cookie, csrf, http.MethodPost, "/api/strategies/test", map[string]any{
+		"title": "编辑中的标题", "content": "编辑中的正文", "name": "草稿记录策略",
+		"token_id": tokenID, "recipients": `["admin"]`, "format": "txt", "strategy_id": strategyID,
+	})
+	if status != 200 {
+		t.Fatalf("draft test status %d: %v", status, out)
+	}
+	data := out["data"].(map[string]any)
+	if data["recorded"] != true || data["record_id"].(float64) <= 0 {
+		t.Errorf("draft test was not recorded: %v", data)
+	}
+	status, out = do(t, server, cookie, csrf, http.MethodGet, "/api/strategies/"+itoa(strategyID)+"/notifications", nil)
+	if status != 200 {
+		t.Fatalf("records status %d: %v", status, out)
+	}
+	rows, _ := out["data"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("records = %v, want 1 draft test row", out["data"])
+	}
+	row := rows[0].(map[string]any)
+	if row["trigger"] != "测试推送（编辑界面）" || row["status"] != "sent" || row["title"] != "编辑中的标题" || row["message"] != "编辑中的正文" {
+		t.Errorf("unexpected draft test record: %v", row)
+	}
+	if row["token_name"] != "草稿测试令牌" || row["msg_id"] != "msg-draft-1" {
+		t.Errorf("draft test record missing delivery details: %v", row)
+	}
+}
+
+func TestFailedStrategyTestPushIsRecorded(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":903,"msg":"invalid token","data":""}`))
+	}))
+	defer fake.Close()
+	original := push.Endpoint
+	push.Endpoint = fake.URL
+	defer func() { push.Endpoint = original }()
+
+	server, _ := newTestServer(t)
+	cookie, csrf := login(t, server, "admin", "SuperSecret12345")
+	_, out := do(t, server, cookie, csrf, http.MethodPost, "/api/strategies", map[string]any{
+		"name": "失败记录策略", "type": "milestone", "enabled": true, "recipients": []string{"admin"},
+	})
+	if out["ok"] != true {
+		t.Fatalf("create strategy: %v", out)
+	}
+	strategyID := int64(out["data"].(map[string]any)["id"].(float64))
+
+	status, out := do(t, server, cookie, csrf, http.MethodPost, "/api/strategies/"+itoa(strategyID)+"/test", map[string]any{
+		"title": "会失败的标题", "content": "会失败的正文", "format": "txt",
+	})
+	if status != 502 {
+		t.Fatalf("failed test push status %d, want 502: %v", status, out)
+	}
+	status, out = do(t, server, cookie, csrf, http.MethodGet, "/api/strategies/"+itoa(strategyID)+"/notifications", nil)
+	if status != 200 {
+		t.Fatalf("records status %d: %v", status, out)
+	}
+	rows, _ := out["data"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("records = %v, want 1 failed row", out["data"])
+	}
+	row := rows[0].(map[string]any)
+	if row["status"] != "failed" || row["last_error"] == "" || row["title"] != "会失败的标题" {
+		t.Errorf("unexpected failed test record: %v", row)
 	}
 }

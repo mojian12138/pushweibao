@@ -567,6 +567,10 @@ type testPushBody struct {
 	// Format is the way the message is written: html, txt or markdown. It
 	// decides the PushPlus template the message is sent with.
 	Format string `json:"format"`
+	// AutoRender asks the server to render the strategy's live template with
+	// the real devices, so the card's test button sends exactly what the
+	// strategy would send when it fires, without opening an editor.
+	AutoRender bool `json:"auto_render"`
 }
 
 // sendTestPush sends a message with the token of the current account and
@@ -679,17 +683,21 @@ func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 	}
 	var body testPushBody
 	_ = decode(r, &body)
-	var name, msg, recipients string
+	var name, typ, offsetsRaw, msg, titleTemplate, itemTemplate, recipients string
+	var horizon int
 	var tokenID int64
 	var format string
 	// Use the live words of a bound template, the same way the list and the
 	// scheduler do, so a test push does not send the snapshot left behind
 	// when the template was edited.
-	e = s.db.QueryRow(`SELECT s.name,
+	e = s.db.QueryRow(`SELECT s.name,s.type,s.offsets,s.horizon_days,
 		CASE WHEN t.id IS NOT NULL THEN t.body_template ELSE s.template END,
+		CASE WHEN t.id IS NOT NULL THEN t.title_template ELSE s.title_template END,
+		CASE WHEN t.id IS NOT NULL THEN t.item_template ELSE s.item_template END,
 		s.recipients,COALESCE(s.token_id,0),
 		CASE WHEN t.id IS NOT NULL THEN t.format ELSE s.format END
-		FROM strategies s LEFT JOIN push_templates t ON t.id=s.template_id WHERE s.id=?`, id).Scan(&name, &msg, &recipients, &tokenID, &format)
+		FROM strategies s LEFT JOIN push_templates t ON t.id=s.template_id WHERE s.id=?`, id).
+		Scan(&name, &typ, &offsetsRaw, &horizon, &msg, &titleTemplate, &itemTemplate, &recipients, &tokenID, &format)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "策略不存在")
 		return
@@ -713,8 +721,49 @@ func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 			token = t
 		}
 	}
-	title := firstNonEmpty(body.Title, "策略测试："+name)
-	content := firstNonEmpty(body.Content, msg)
+
+	// The card's "测试推送" sends the message the strategy would really
+	// send: the server renders the live template with the current devices,
+	// the same way the preview and the scheduler do. An explicit title or
+	// content from the editor still wins, so that dialog sends what the
+	// user confirmed.
+	autoRender := body.AutoRender || (strings.TrimSpace(body.Title) == "" && strings.TrimSpace(body.Content) == "")
+	renderedTitle, renderedContent := "", ""
+	windowCount := 0
+	if autoRender {
+		offsets := []int{}
+		_ = json.Unmarshal([]byte(offsetsRaw), &offsets)
+		if len(offsets) == 0 {
+			offsets = template.DefaultOffsets
+		}
+		widest := 0
+		for _, o := range offsets {
+			if o > widest {
+				widest = o
+			}
+		}
+		if horizon <= 0 {
+			horizon = 90
+		}
+		out, status, err := s.buildStrategyPreview(r, previewRequest{
+			Kind: typ, Mode: "real", Title: titleTemplate, Content: msg,
+			Item: itemTemplate, Format: format, Offsets: offsets,
+			Window: widest, Horizon: horizon,
+		})
+		if err != nil {
+			fail(w, status, previewErrorCode(status), err.Error())
+			return
+		}
+		if strings.TrimSpace(out.Content) == "" {
+			fail(w, 400, "VALIDATION", "策略当前没有可推送的消息内容")
+			return
+		}
+		renderedTitle = firstNonEmpty(out.Title, "维保到期提醒")
+		renderedContent = out.Content
+		windowCount = out.WindowCount
+	}
+	title := firstNonEmpty(body.Title, renderedTitle, "策略测试："+name)
+	content := firstNonEmpty(body.Content, renderedContent, msg)
 
 	// The message must already be rendered. The dialog renders it through
 	// the preview before it sends it, so a marker that is still here means
@@ -723,9 +772,17 @@ func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", "消息中还留有未替换的占位符："+strings.Join(keys, "、"))
 		return
 	}
-	msgID, e := s.sendTestPush(r.Context(), token, title, content, currentUser(r).Username, firstNonEmpty(body.Format, format))
-	if e != nil {
-		fail(w, 502, "PUSH_FAILED", e.Error())
+	msgID, sendErr := s.sendTestPush(r.Context(), token, title, content, currentUser(r).Username, firstNonEmpty(body.Format, format))
+	recipientLabel := currentUser(r).Username
+	if len(targets) > 0 {
+		recipientLabel = targets[0]
+	}
+	if token.Kind == push.KindGroup && token.TopicCode != "" {
+		recipientLabel = token.TopicCode
+	}
+	recordID := s.recordTestPush(r.Context(), id, name, "测试推送", token, recipientLabel, title, content, firstNonEmpty(body.Format, format), msgID, sendErr)
+	if sendErr != nil {
+		fail(w, 502, "PUSH_FAILED", sendErr.Error())
 		return
 	}
 	s.log().Record(systemlog.Entry{
@@ -739,7 +796,16 @@ func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 		RefID:    id,
 		IP:       clientIP(r.Context()),
 	})
-	ok(w, testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, targets)))
+	result := testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, targets))
+	result["strategy_id"] = id
+	result["record_id"] = recordID
+	result["recorded"] = recordID > 0
+	result["title"] = title
+	result["content"] = content
+	if autoRender {
+		result["window_count"] = windowCount
+	}
+	ok(w, result)
 }
 
 // testDraftStrategyPush sends the message of a strategy that is being
@@ -754,6 +820,9 @@ func (s *Server) testDraftStrategyPush(w http.ResponseWriter, r *http.Request) {
 		Recipients string `json:"recipients"`
 		// Format is the way the message is written: html, txt or markdown.
 		Format string `json:"format"`
+		// StrategyID is set when the editor was opened for an existing
+		// strategy, so the test push is listed in that strategy's records.
+		StrategyID int64 `json:"strategy_id"`
 	}
 	if decode(r, &body) != nil {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
@@ -791,9 +860,26 @@ func (s *Server) testDraftStrategyPush(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", "消息中还留有未替换的占位符："+strings.Join(keys, "、"))
 		return
 	}
-	msgID, e := s.sendTestPush(r.Context(), token, title, body.Content, currentUser(r).Username, body.Format)
-	if e != nil {
-		fail(w, 502, "PUSH_FAILED", e.Error())
+	msgID, sendErr := s.sendTestPush(r.Context(), token, title, body.Content, currentUser(r).Username, body.Format)
+	// A draft test of an existing strategy is recorded against it, so the
+	// "测试当前内容" button leaves a row in "查看推送记录" too. A brand new
+	// strategy has no row to link yet, so only the system log keeps it.
+	recordID := int64(0)
+	if body.StrategyID > 0 {
+		strategyName := ""
+		if queryErr := s.db.QueryRow(`SELECT name FROM strategies WHERE id=?`, body.StrategyID).Scan(&strategyName); queryErr == nil {
+			recipientLabel := currentUser(r).Username
+			if len(targets) > 0 {
+				recipientLabel = targets[0]
+			}
+			if token.Kind == push.KindGroup && token.TopicCode != "" {
+				recipientLabel = token.TopicCode
+			}
+			recordID = s.recordTestPush(r.Context(), body.StrategyID, strategyName, "测试推送（编辑界面）", token, recipientLabel, title, body.Content, body.Format, msgID, sendErr)
+		}
+	}
+	if sendErr != nil {
+		fail(w, 502, "PUSH_FAILED", sendErr.Error())
 		return
 	}
 	s.log().Record(systemlog.Entry{
@@ -805,7 +891,11 @@ func (s *Server) testDraftStrategyPush(w http.ResponseWriter, r *http.Request) {
 		Actor:    currentUser(r).Username,
 		IP:       clientIP(r.Context()),
 	})
-	ok(w, testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, targets)))
+	result := testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, targets))
+	result["strategy_id"] = body.StrategyID
+	result["record_id"] = recordID
+	result["recorded"] = recordID > 0
+	ok(w, result)
 }
 
 func importErrorSummary(errors []importexport.RowError) string {

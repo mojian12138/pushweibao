@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"maintenance-reminder/internal/push"
 )
@@ -63,4 +64,54 @@ func testPushResult(msgID string, target testPushTarget) map[string]any {
 		"recipients":      target.Recipients,
 		"recipients_text": target.RecipientsText,
 	}
+}
+
+// recordTestPush writes a strategy test push into notification_outbox, so
+// that the "查看推送记录" dialog lists the messages sent while testing the
+// strategy, linked to the strategy like a scheduled message. A successful
+// test is stored as sent (it is not delivered twice by the worker); a failed
+// test is stored as failed with its error so it can be retried from the
+// records dialog. It returns the new row id, or 0 when the row could not be
+// written.
+func (s *Server) recordTestPush(ctx context.Context, strategyID int64, strategyName, trigger string, token push.Token, recipient, title, content, format, msgID string, sendErr error) int64 {
+	defaults := s.pushDefaults(ctx)
+	channel := firstNonEmpty(token.Channel, defaults["channel"], "wechat")
+	tokenName := strings.TrimSpace(token.Name)
+	if tokenName == "" {
+		if token.ID > 0 {
+			tokenName = "未命名令牌"
+		} else {
+			tokenName = "全局默认令牌"
+		}
+	}
+	topic := ""
+	if token.Kind == push.KindGroup {
+		topic = token.TopicCode
+	}
+	if strings.TrimSpace(trigger) == "" {
+		trigger = "测试推送"
+	}
+	format = firstNonEmpty(format, token.Template, defaults["template"], "markdown")
+	status := "sent"
+	lastError := ""
+	if sendErr != nil {
+		status = "failed"
+		lastError = sendErr.Error()
+	}
+	key := fmt.Sprintf("test:%d:%d", strategyID, time.Now().UnixNano())
+	res, err := s.db.ExecContext(ctx, `INSERT INTO notification_outbox(dedupe_key,project_name,strategy_name,trigger_point,channel,recipient,title,message,status,attempts,next_attempt,last_error,created_at,sent_at,token_id,token_name,channel_detail,msg_id,format,strategy_id)
+		VALUES(?,?,?,?,?,?,?,?,?,1,CURRENT_TIMESTAMP,?,CURRENT_TIMESTAMP,CASE WHEN ?='sent' THEN CURRENT_TIMESTAMP ELSE '' END,?,?,?,?,?,?)`,
+		key, "", strategyName, trigger, channel, recipient, title, content, status, lastError, status, nullableTestID(token.ID), tokenName, topic, msgID, format, nullableTestID(strategyID))
+	if err != nil {
+		return 0
+	}
+	id, _ := res.LastInsertId()
+	return id
+}
+
+func nullableTestID(id int64) any {
+	if id == 0 {
+		return nil
+	}
+	return id
 }

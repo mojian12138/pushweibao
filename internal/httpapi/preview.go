@@ -72,29 +72,51 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
 		return
 	}
+	out, status, err := s.buildStrategyPreview(r, req)
+	if err != nil {
+		fail(w, status, previewErrorCode(status), err.Error())
+		return
+	}
+	respondPreview(w, out)
+}
+
+// previewErrorCode maps the HTTP status of a preview failure to the error
+// code the API reports, so the web handler and the internal renderer agree.
+func previewErrorCode(status int) string {
+	switch status {
+	case 400:
+		return "VALIDATION"
+	case 404:
+		return "NOT_FOUND"
+	case 500:
+		return "INTERNAL"
+	default:
+		return "BAD_REQUEST"
+	}
+}
+
+// buildStrategyPreview renders a strategy template without writing a
+// response, so a test push can reuse the exact preview the editor shows.
+func (s *Server) buildStrategyPreview(r *http.Request, req previewRequest) (previewResponse, int, error) {
 	kind := req.Kind
 	if kind == "" {
 		kind = template.KindMilestone
 	}
 	if kind != template.KindMilestone && kind != template.KindMonthly && kind != template.KindCycle {
-		fail(w, 400, "VALIDATION", "策略类型无效")
-		return
+		return previewResponse{}, 400, fmt.Errorf("策略类型无效")
 	}
 
 	// A template that uses a marker the kind does not support is reported as
 	// an error, the same way the save does.
 	if e := template.Validate(kind, req.Content, false); e != nil {
-		fail(w, 400, "VALIDATION", e.Error())
-		return
+		return previewResponse{}, 400, e
 	}
 	if e := template.ValidateTitle(req.Title); e != nil {
-		fail(w, 400, "VALIDATION", e.Error())
-		return
+		return previewResponse{}, 400, e
 	}
 	if req.Item != "" {
 		if e := template.ValidateItem(req.Item); e != nil {
-			fail(w, 400, "VALIDATION", e.Error())
-			return
+			return previewResponse{}, 400, e
 		}
 	}
 
@@ -120,8 +142,7 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 		if req.Item != "" {
 			out.Item = template.SampleItem(req.Item)
 		}
-		respondPreview(w, out)
-		return
+		return out, 200, nil
 	}
 
 	// The real mode renders with the records of the database. What the
@@ -139,8 +160,7 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 		}
 		summary, rows, err := s.buildPreviewSummary(r, req.Item, out.Format, horizon)
 		if err != nil {
-			fail(w, 500, "INTERNAL", err.Error())
-			return
+			return previewResponse{}, 500, err
 		}
 		// A summary template may also hold the grouped list, so the list is
 		// laid out from the same rows instead of being left as a marker.
@@ -155,14 +175,12 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 		if req.Item != "" {
 			out.Item = template.RenderItem(req.Item, summary.Device, summary.Days)
 		}
-		respondPreview(w, out)
-		return
+		return out, 200, nil
 	}
 
 	d, days, id, err := s.loadPreviewDevice(r, req.DeviceID)
 	if err != nil {
-		fail(w, 404, "NOT_FOUND", err.Error())
-		return
+		return previewResponse{}, 404, err
 	}
 	out.UsedDeviceID = id
 	// The grouped list of a milestone message is filled with the devices
@@ -184,7 +202,7 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 	if req.Item != "" {
 		out.Item = template.RenderItem(req.Item, d, days)
 	}
-	respondPreview(w, out)
+	return out, 200, nil
 }
 
 // summaryOfRows lays out the summary of the rows a preview covers, so that a
