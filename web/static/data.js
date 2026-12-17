@@ -90,35 +90,35 @@ function pickBackupFile(onRestored) {
     try {
       parsed = JSON.parse(await file.text());
     } catch (e) {
-      alert('这个文件不是有效的备份文件，可能没有下载完整。');
+      toast('这个文件不是有效的备份文件，可能没有下载完整。','error');
       return;
     }
     const meta = parsed && parsed.meta;
     if (!meta || meta.format !== 'maintenance-reminder-backup') {
-      alert('这个文件不是本系统导出的备份文件，请选择文件名以“维保备份”开头的文件。');
+      toast('这个文件不是本系统导出的备份文件，请选择文件名以“维保备份”开头的文件。','error');
       return;
     }
     const mode = document.querySelector('input[name=restoreMode]:checked')?.value || 'replace';
-    if (!confirmRestore(file, meta, mode)) return;
+    if (!await confirmRestore(file, meta, mode)) return;
     await runRestore(file, mode, onRestored);
   };
   input.click();
 }
 
 // confirmRestore describes the file in words and asks for a confirmation.
-function confirmRestore(file, meta, mode) {
+async function confirmRestore(file, meta, mode) {
   const counts = meta.counts || {};
   const lines = Object.entries(counts).map(([table, n]) => `  ${BACKUP_LABELS[table] || table}：${n}`).join('\n');
   const head = mode === 'replace'
     ? '⚠️ 覆盖恢复会清空现有数据，然后写入这个备份里的内容。'
     : '合并恢复会保留现有数据，只补上备份里缺少的记录。';
-  return confirm(
-    `备份文件：${file.name}\n` +
-    `备份时间：${meta.created_at || '未知'}\n` +
-    `由账号：${meta.created_by || '未知'} 导出\n\n` +
-    `文件内容：\n${lines}\n\n` +
-    head + '\n\n确定继续吗？'
-  );
+  const escLine = text => esc(text).replace(/\n/g, '<br>');
+  return confirmDialog({
+    title: '确认恢复备份',
+    html: `<p>${escLine(`备份文件：${file.name}`)}</p><p>${escLine(`备份时间：${meta.created_at || '未知'}\n由账号：${meta.created_by || '未知'} 导出`)}</p><p>${escLine(`文件内容：\n${lines}`)}</p><p class="confirm-warning">${escLine(head)}</p><p>确定继续吗？</p>`,
+    confirmText: '继续恢复',
+    danger: mode === 'replace',
+  });
 }
 
 const BACKUP_LABELS = {
@@ -150,10 +150,10 @@ async function runRestore(file, mode, onRestored) {
     if (!res.ok) throw Error(out.error?.message || '恢复失败');
     const restored = out.data.restored || {};
     const lines = Object.entries(restored).map(([table, n]) => `  ${BACKUP_LABELS[table] || table}：${n} 条`).join('\n');
-    alert(`恢复完成。\n\n${lines}${out.data.safety_backup ? `\n\n恢复前的数据已另存为 ${out.data.safety_backup}` : ''}\n\n请刷新页面查看最新数据。`);
+    toast(`恢复完成：${lines.replace(/\n/g,'；')}${out.data.safety_backup ? `；恢复前的数据已另存为 ${out.data.safety_backup}` : ''}；请刷新页面查看最新数据。`,'success',{duration:9000});
     if (onRestored) onRestored();
   } catch (e) {
-    alert(e.message);
+    toast(e.message,'error');
   } finally {
     if (button) {
       button.disabled = false;

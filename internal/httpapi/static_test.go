@@ -235,3 +235,91 @@ func TestBackupAnswersWithADownloadName(t *testing.T) {
 		t.Errorf("the backup file name is not the one the page shows: %q", disposition)
 	}
 }
+
+// TestNotificationUXAssets guards the interface of the notification page:
+// two tabs, strategy cards with switches and previews, the four-section
+// editor, template references/diff/copy, and the global toast/confirm and
+// dialog accessibility pieces. The repository has no JavaScript runtime in
+// CI, so these markers keep the embedded UI from silently drifting back to
+// the old blocking dialogs or single-column page.
+func TestNotificationUXAssets(t *testing.T) {
+	server, _ := newTestServer(t)
+	fetch := func(name string) string {
+		t.Helper()
+		res, err := http.Get(server.URL + "/static/" + name)
+		if err != nil {
+			t.Fatalf("fetch %s: %v", name, err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if res.StatusCode != 200 {
+			t.Fatalf("%s status %d", name, res.StatusCode)
+		}
+		return string(body)
+	}
+	js := fetch("notifications.js")
+	for _, marker := range []string{
+		`class="tabs" role="tablist"`, `role="tab"`, `tab-count`, `aria-selected`,
+		`duplicateMinuteGroups`, `注意重复推送`, `查看推送记录`, `strategyRecordsModal`,
+		`resetStrategyModal`, `恢复默认设置`, `class="switch-inline"`, `role="switch"`,
+		`strategy-preview-details`, `data-tab="strategies"`, `data-tab="templates"`,
+		`editor-steps`, `sec-basic`, `sec-schedule`, `sec-content`, `sec-advanced`,
+		`modal-sticky`, `monthlyDayHint`, `1–28`, `validateCronNow`, `cron-example`,
+		`nextFires`, `templateChangeNotice`, `editSelectedTemplate`,
+		`reference_strategies`, `templateResetModal`, `diffLines`, `diff-del`, `diff-add`,
+		`showTemplateTools=ts.length>=5`, `templateKindFilter`, `templateSourceFilter`,
+		`t-copy`, `模板名称已存在`, `attachPreviewExpand`, `preview-clamp`,
+		`toast(`, `confirmDialog(`, `window_count`, `recipients_text`, `receiver`,
+		`aria-live`, `aria-invalid`,
+	} {
+		if !strings.Contains(js, marker) {
+			t.Errorf("notifications.js is missing %q", marker)
+		}
+	}
+	app := fetch("app.js")
+	for _, marker := range []string{
+		`function toast`, `function confirmDialog`, `role="alertdialog"`, `aria-modal`,
+		`_onClose`, `focusableIn`, `e.key==='Escape'`, `登录已失效`,
+	} {
+		if !strings.Contains(app, marker) {
+			t.Errorf("app.js is missing %q", marker)
+		}
+	}
+	editor := fetch("editor.js")
+	if !strings.Contains(editor, `root._kind`) {
+		t.Error("editor.js does not read the kind of the dialog from root._kind")
+	}
+	strategyEditor := fetch("strategy-editor.js")
+	for _, marker := range []string{`strategyTestResult`, `实际接收`, `recipients_text`, `window_count`} {
+		if !strings.Contains(strategyEditor, marker) {
+			t.Errorf("strategy-editor.js is missing %q", marker)
+		}
+	}
+	css := fetch("app.css")
+	for _, marker := range []string{
+		`.tabs`, `.tab-count`, `.toast-root`, `.switch-inline`, `.modal-sticky`,
+		`.editor-steps`, `.preview-clamp`, `.diff-del`, `.diff-add`, `.test-result`,
+		`.field-error`, `:focus-visible`, `@media(max-width:700px)`, `.state-box`,
+		`.notice-warn`,
+	} {
+		if !strings.Contains(css, marker) {
+			t.Errorf("app.css is missing %q", marker)
+		}
+	}
+	html := fetch("index.html")
+	if !strings.Contains(html, "toastRoot") {
+		t.Error("index.html does not carry the toast container")
+	}
+	// Native blocking dialogs are replaced by the toast and confirm helpers.
+	for _, name := range []string{"app.js", "notifications.js", "editor.js", "data.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js"} {
+		body := fetch(name)
+		for _, forbidden := range []string{"alert(", "confirm(", "prompt("} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("%s still calls native %s", name, forbidden)
+			}
+		}
+	}
+}

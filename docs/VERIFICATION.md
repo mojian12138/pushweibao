@@ -221,3 +221,31 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/
 - 服务已重启并监听 `0.0.0.0:20000`。迁移 009 已在现有 `maintenance.db` 生效：登录与策略列表冒烟显示「默认里程碑提醒」`cron_expr='0 9 * * *'` / 「每天 09:00」，「月度汇总」`cron_expr='0 9 1 * *'` / 「每月 1 日 09:00」；`/api/cron-describe` 对 `0 9 1 * *` 返回 `describe='每月 1 日 09:00'`、`next='2027-01-01 09:00'`；内嵌 `notifications.js` 已含统一编辑界面标记且无 `window` 模式标记。原库设备数据保留（现有 8 台设备）。
 - 前端仍仅做静态标记检查，本机未安装 Node，未执行 JS 引擎语法检查或真实浏览器交互。
 - 验证强度边界同 `docs/INVARIANTS.md`：定时行为由调度扫描单元/集成测试与迁移测试覆盖，未做真实挂钟跨午夜长跑或形式化证明。
+
+
+---
+
+## 7. 后续阶段：通知策略/模板界面与后端接口完善
+
+验证日期：2026-12-17。基线提交：`6e7f206`。本阶段新增迁移 010，完善策略/模板管理接口、测试推送结果字段与通知页交互；仍保持纯 Go、内嵌静态资源、SQLite 迁移架构，不引入 Node/CGO。
+
+### 改动摘要
+
+1. **迁移 010**（`internal/db/migrations/010_notification_ux.sql`）：`strategies.builtin` 标记 001 种子策略，用户自己创建的策略保持 0；`notification_outbox.strategy_id` 外键（`ON DELETE SET NULL`）按 `strategy_name` 回填，并建立 `idx_outbox_strategy`。调度器所有入队路径写入 `strategy_id`。
+2. **策略接口**（`internal/httpapi/data.go`、`server.go`）：策略列表补充 `builtin`、`next_fire`/`next_fires`、`resolved_recipients`、失效账号/令牌提示、`last_push`；新增内置策略 `reset-preview`/`reset` 与策略专属 `notifications`；`/api/notifications` 支持 `strategy_id` 过滤；保存策略校验每月日期仅 1–28 日。
+3. **模板接口**（`internal/httpapi/templates.go`）：列表返回引用次数、引用策略、内置默认内容；名称重名不区分大小写拒绝；内置模板可编辑、重置前返回当前/默认差异；新增复制接口；删除前检查引用策略并阻断；`/api/cron-describe` 返回时区、偏移、说明、下次及未来 3 次。
+4. **预览与测试推送**（`preview.go`、`testtarget.go`、`import.go`、`pushtokens.go`）：所有预览路径返回 `window_count`；设备/令牌/策略/草稿测试推送统一返回实际渠道、令牌名、实际接收者与策略接收账号。
+5. **通知页前端**（`web/static/notifications.js`、`app.js`、`editor.js`、`strategy-editor.js`、`device-test.js`、`token-test.js`、`data.js`、`app.css`、`index.html`）：拆分推送策略/推送模板标签页并保留 DOM 状态；策略卡片、开关即时反馈、重复分钟提示、默认折叠预览、重置确认、策略记录弹窗；四段式策略编辑弹窗、步骤导航、固定底部、未保存确认、服务端未来 3 次/时区、Cron 示例与就地校验、1–28 日提示、模板切换确认与弹窗内编辑模板、真实覆盖数预览与展开/防抖；模板卡片引用/复制/筛选/重置 diff/重名提示/引用删除阻断；全局 Toast、确认弹窗、弹窗焦点锁定/Esc/ARIA 关联、移动端布局。前端所有原生 `alert(`/`confirm(`/`prompt(` 已移除（静态测试守护）。
+6. **测试补充**：新增 `internal/httpapi/notification_ux_test.go`（8 个测试：cron 未来 3 次与时区、策略列表字段/重置/记录/删除链接置空、策略重置、模板引用/复制/重置差异/重名/删除阻断、月度 1–28 校验、测试推送实际接收者、预览覆盖数）、`internal/db/migration_010_test.go`、`TestNotificationUXAssets` 静态契约测试，并扩展 `TestDefaultMilestoneDoesNotFireAtMidnight` 断言 outbox `strategy_id`。
+
+### 验证结果
+
+```sh
+go test ./... -count=1 -cover
+go vet ./...
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
+```
+
+- 全部测试通过；`go vet ./...` 无输出；静态二进制构建成功。
+- 覆盖率：`internal/httpapi` 68.0%，`internal/db` 74.3%，`internal/scheduler` 81.2%，`internal/template` 84.6%，其余包与上一阶段持平。
+- 验证强度：后端接口、迁移、调度入队字段、测试推送目标字段为机器可检验的集成/单元测试；模板引用与重名、重置目标为集成测试 + 书面论证；前端为静态标记契约检查 + 人工代码审查，并临时使用本机模块缓存中的 Goja 解析器（未写入项目依赖，非 Node/CGO）对 7 个静态 JS 文件做语法解析，全部通过；未执行真实浏览器交互或 DOM/事件运行时测试，差异渲染、焦点锁定、防抖与移动端布局未做自动化验证。上述验证不构成形式化证明。

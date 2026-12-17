@@ -669,7 +669,7 @@ func (s *Server) testDevicePush(w http.ResponseWriter, r *http.Request) {
 		fail(w, 502, "PUSH_FAILED", e.Error())
 		return
 	}
-	ok(w, map[string]any{"sent": true, "msg_id": msgID})
+	ok(w, testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, []string{currentUser(r).Username})))
 }
 func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -739,7 +739,7 @@ func (s *Server) testStrategyPush(w http.ResponseWriter, r *http.Request) {
 		RefID:    id,
 		IP:       clientIP(r.Context()),
 	})
-	ok(w, map[string]any{"sent": true, "msg_id": msgID})
+	ok(w, testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, targets)))
 }
 
 // testDraftStrategyPush sends the message of a strategy that is being
@@ -805,7 +805,7 @@ func (s *Server) testDraftStrategyPush(w http.ResponseWriter, r *http.Request) {
 		Actor:    currentUser(r).Username,
 		IP:       clientIP(r.Context()),
 	})
-	ok(w, map[string]any{"sent": true, "msg_id": msgID})
+	ok(w, testPushResult(msgID, s.describeTestPushTarget(r.Context(), token, targets)))
 }
 
 func importErrorSummary(errors []importexport.RowError) string {

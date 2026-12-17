@@ -49,6 +49,16 @@ func TestDefaultMilestoneDoesNotFireAtMidnight(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("the default milestone queued %d messages at 09:00, want 1", count)
 	}
+	var queuedStrategyID, strategyID int64
+	if err := s.DB.QueryRow(`SELECT strategy_id FROM notification_outbox LIMIT 1`).Scan(&queuedStrategyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB.QueryRow(`SELECT id FROM strategies WHERE name='默认里程碑提醒'`).Scan(&strategyID); err != nil {
+		t.Fatal(err)
+	}
+	if queuedStrategyID != strategyID {
+		t.Fatalf("outbox strategy_id = %d, want %d", queuedStrategyID, strategyID)
+	}
 }
 
 // TestLegacyEmptyScheduleStillFiresOnFirstScan keeps the compatibility path:

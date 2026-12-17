@@ -1,5 +1,135 @@
-const app=document.querySelector('#app');let state={user:null,csrf:'',page:'dashboard',filter:{}};const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(path,opts={}){const headers={'Content-Type':'application/json',...(opts.headers||{})};if(state.csrf)headers['X-CSRF-Token']=state.csrf;const res=await fetch('/api'+path,{...opts,headers,credentials:'same-origin'});if(!res.ok&&res.headers.get('content-type')?.includes('json')){const x=await res.json();throw Error(x.error?.message||'请求失败')}if(!res.ok)throw Error('请求失败：'+res.status);return res.headers.get('content-type')?.includes('json')?res.json():res.blob()}
+const app=document.querySelector('#app');
+let state={user:null,csrf:'',page:'dashboard',filter:{},notificationTab:'strategies',strategyPreviewOpen:{},templateQuery:{q:'',kind:'',source:''}};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// Toast messages replace blocking alert dialogs: a result or an error shows
+// in the corner, can be dismissed, and never freezes the page.
+function toast(message,type='info',opts={}){
+  let root=document.querySelector('#toastRoot');
+  if(!root){root=document.createElement('div');root.id='toastRoot';root.className='toast-root';root.setAttribute('role','status');root.setAttribute('aria-live','polite');root.setAttribute('aria-atomic','false');document.body.append(root)}
+  const node=document.createElement('div');
+  node.className='toast toast-'+type;
+  node.setAttribute('role',type==='error'?'alert':'status');
+  const icon=type==='success'?'✓':type==='error'?'!':type==='warning'?'⚠':'i';
+  node.innerHTML=`<span class="toast-icon" aria-hidden="true">${icon}</span><div class="toast-body"><p>${esc(message)}</p>${opts.actionLabel?`<button type="button" class="link-btn toast-action">${esc(opts.actionLabel)}</button>`:''}</div><button type="button" class="toast-close" aria-label="关闭提示">×</button>`;
+  const close=()=>{if(!node.isConnected)return;node.classList.add('toast-leaving');setTimeout(()=>node.remove(),160)};
+  node.querySelector('.toast-close').onclick=close;
+  if(opts.actionLabel&&opts.onAction){node.querySelector('.toast-action').onclick=()=>{close();opts.onAction()}}
+  root.append(node);
+  const ms=opts.duration??(type==='error'?7000:type==='warning'?6000:3500);
+  if(ms>0)setTimeout(close,ms);
+  return node;
+}
+
+// confirmDialog is a keyboard-accessible replacement for native browser
+// confirmations, used for disable/delete/reset before an action runs.
+function confirmDialog({title='请确认',message='',html='',confirmText='确定',cancelText='取消',danger=false}={}){
+  return new Promise(resolve=>{
+    const wrap=document.createElement('div');
+    wrap.className='modal-backdrop confirm-backdrop';
+    wrap.innerHTML=`<section class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+      <h2 id="confirmTitle">${esc(title)}</h2>
+      <div class="confirm-message">${html||`<p>${esc(message)}</p>`}</div>
+      <div class="actions confirm-actions">
+        <button type="button" class="secondary confirm-cancel">${esc(cancelText)}</button>
+        <button type="button" class="${danger?'danger':''} confirm-ok">${esc(confirmText)}</button>
+      </div>
+    </section>`;
+    let done=false;
+    const finish=v=>{if(done)return;done=true;wrap.remove();resolve(v)};
+    wrap._onClose=()=>finish(false);
+    document.body.append(wrap);
+    wrap.querySelector('.confirm-cancel').onclick=()=>finish(false);
+    wrap.querySelector('.confirm-ok').onclick=()=>finish(true);
+    wrap.addEventListener('mousedown',e=>{if(e.target===wrap)finish(false)});
+    setTimeout(()=>wrap.querySelector('.confirm-cancel')?.focus(),0);
+  });
+}
+
+// Modal accessibility: role/aria labels, focus lock, Esc to close and focus
+// restoration for every dialog on the page, including the older editors that
+// still append .modal-backdrop directly.
+const FOCUSABLE='a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+let focusBeforeModal=null;
+function modalStack(){return [...document.querySelectorAll('.modal-backdrop')].filter(el=>el.isConnected)}
+function topModal(){const list=modalStack();return list[list.length-1]||null}
+function focusableIn(root){return [...root.querySelectorAll(FOCUSABLE)].filter(el=>!el.hidden&&el.offsetParent!==null&&!el.closest('[hidden]'))}
+function enhanceModal(wrap){
+  if(!wrap||!wrap.classList.contains('modal-backdrop')||wrap.dataset.modalEnhanced)return;
+  wrap.dataset.modalEnhanced='1';
+  const box=wrap.querySelector('.modal');
+  if(box){
+    box.setAttribute('role',box.getAttribute('role')||'dialog');
+    box.setAttribute('aria-modal','true');
+    const heading=box.querySelector('h1,h2,h3');
+    if(heading){if(!heading.id)heading.id='modalTitle'+(++enhanceModal.seq);box.setAttribute('aria-labelledby',heading.id)}
+    if(!box.hasAttribute('tabindex'))box.setAttribute('tabindex','-1');
+  }
+  setTimeout(()=>{
+    if(!wrap.isConnected)return;
+    const target=wrap.querySelector('[autofocus]')||focusableIn(box||wrap)[0]||box||wrap;
+    if(target&&target.focus)target.focus();
+  },0);
+}
+enhanceModal.seq=0;
+const modalObserver=new MutationObserver(muts=>{
+  for(const m of muts){
+    for(const n of m.addedNodes){
+      if(n.nodeType!==1)continue;
+      if(n.classList.contains('modal-backdrop'))enhanceModal(n);
+      else n.querySelectorAll?.('.modal-backdrop').forEach(enhanceModal);
+    }
+  }
+  const empty=modalStack().length===0;
+  if(empty&&focusBeforeModal&&focusBeforeModal.isConnected){const f=focusBeforeModal;focusBeforeModal=null;setTimeout(()=>f.focus?.(),0)}
+});
+document.addEventListener('focusin',e=>{
+  const active=topModal();
+  if(!active)return;
+  if(active.contains(e.target))return;
+  if(active.dataset.modalEnhanced||active.querySelector('.modal')){const f=focusableIn(active)[0]||active.querySelector('.modal');f?.focus?.()}
+},true);
+document.addEventListener('keydown',e=>{
+  const active=topModal();
+  if(!active)return;
+  if(e.key==='Escape'){
+    e.preventDefault();
+    if(active._locked)return;
+    if(typeof active._onClose==='function')active._onClose();else active.remove();
+    return;
+  }
+  if(e.key==='Tab'){
+    const list=focusableIn(active);
+    if(!list.length){e.preventDefault();active.querySelector('.modal')?.focus?.();return}
+    const first=list[0],last=list[list.length-1];
+    if(!active.contains(document.activeElement)){e.preventDefault();(e.shiftKey?last:first).focus()}
+    else if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}
+    else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}
+  }
+});
+modalObserver.observe(document.body,{childList:true});
+const origAppend=Document.prototype.appendChild;
+// Remember the opener when the first dialog opens; observer restoration below
+// uses the element focused right before a dialog appears.
+document.addEventListener('click',e=>{if(!topModal()&&e.target.closest?.('button,.link-btn'))focusBeforeModal=e.target.closest('button,.link-btn')},true);
+
+async function api(path,opts={}){
+  const headers={'Content-Type':'application/json',...(opts.headers||{})};
+  if(state.csrf)headers['X-CSRF-Token']=state.csrf;
+  const res=await fetch('/api'+path,{...opts,headers,credentials:'same-origin'});
+  if(!res.ok&&res.headers.get('content-type')?.includes('json')){
+    const x=await res.json();
+    const err=Error(x.error?.message||'请求失败');err.status=res.status;err.code=x.error?.code;
+    if(res.status===401&&path!=='/login'){
+      state.user=null;
+      if(typeof render==='function')render();
+      toast('登录已失效，请重新登录','warning',{duration:6000});
+    }
+    throw err;
+  }
+  if(!res.ok)throw Error('请求失败：'+res.status);
+  return res.headers.get('content-type')?.includes('json')?res.json():res.blob();
+}
 function shell(content){app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="brand">维保提醒</div><nav class="nav">${[['dashboard','看板'],['devices','设备管理'],['strategies','通知策略'],...(state.user.role==='admin'?[['logs','系统日志'],['settings','系统设置']]:[])].map(([id,label])=>`<button data-page="${id}" class="${state.page===id?'active':''}">${label}</button>`).join('')}</nav></aside><section class="content"><header class="topbar"><span>${esc(state.user.username)} · ${state.user.role==='admin'?'管理员':'只读'}</span><button id="logout" class="secondary">退出</button></header><main class="page">${content}</main></section></div>`;app.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{state.page=b.dataset.page;render()});app.querySelector('#logout').onclick=async()=>{try{await api('/logout',{method:'POST'})}catch{}state.user=null;render()}}
 function login(){app.innerHTML=`<section class="login"><h1>维保提醒系统</h1><form id="loginForm" class="form"><label>账号<input name="username" autocomplete="username" required></label><label>密码<input name="password" type="password" autocomplete="current-password" required></label><div id="loginError" class="error" hidden></div><button>登录</button></form></section>`;app.querySelector('#loginForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(f))});const x=await r.json();if(!r.ok)throw Error(x.error?.message||'登录失败');state.user=x.data;state.csrf=x.data.csrf_token;render()}catch(err){const n=app.querySelector('#loginError');n.textContent=err.message;n.hidden=false}}}
 function modal(title,fields,initial={},submit){const wrap=document.createElement('div');wrap.className='modal-backdrop';wrap.innerHTML=`<section class="modal"><h2>${title}</h2><form class="form-grid">${fields.map(f=>`<label class="${f.wide?'span-2':''}">${f.label}${f.type==='select'?`<select name="${f.name}">${f.options.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('')}</select>`:f.type==='textarea'?`<textarea name="${f.name}" rows="3"></textarea>`:`<input name="${f.name}" type="${f.type||'text'}" ${f.required?'required':''} ${f.min!==undefined?`min="${f.min}"`:''}>`}</label>`).join('')}<div class="span-2 error" hidden></div><div class="span-2 actions"><button type="button" class="secondary cancel">取消</button><button>保存</button></div></form></section>`;document.body.append(wrap);const form=wrap.querySelector('form');for(const f of fields){const x=form.elements[f.name];if(!x)continue;if(initial[f.name]!==undefined)x.value=initial[f.name]}wrap.querySelector('.cancel').onclick=()=>wrap.remove();form.onsubmit=async e=>{e.preventDefault();const out={};for(const f of fields){let v=form.elements[f.name]?.value;if(f.number)v=Number(v);out[f.name]=v}try{await submit(out);wrap.remove();render()}catch(err){const box=form.querySelector('.error');box.textContent=err.message;box.hidden=false}}}
@@ -190,7 +320,7 @@ async function devices(){
   document.querySelector('#template')?.addEventListener('click',()=>download('/devices/template.xlsx'));
   document.querySelector('#import')?.addEventListener('click',()=>uploadFile('/devices/import'));
   document.querySelectorAll('.edit').forEach(b=>b.onclick=()=>deviceModal(ds.find(d=>d.id==b.dataset.id)));
-  document.querySelectorAll('.del').forEach(b=>b.onclick=async()=>{if(confirm('确定删除此设备？')){try{await api('/devices/'+b.dataset.id,{method:'DELETE'});render()}catch(e){alert(e.message)}}});
+  document.querySelectorAll('.del').forEach(b=>b.onclick=async()=>{if(await confirmDialog({title:'删除设备',message:'确定删除此设备？删除后设备资料和维保金额记录将一并移除。',confirmText:'删除',danger:true})){try{await api('/devices/'+b.dataset.id,{method:'DELETE'});toast('设备已删除','success');render()}catch(e){toast(e.message,'error')}}});
   document.querySelectorAll('.testpush').forEach(b=>b.onclick=()=>deviceTestModal(b.dataset.id));
 }
 
@@ -393,11 +523,11 @@ function formatLabel(f){
 // The strategy list. Every strategy is a card: the name and the buttons sit
 // on one line at the top, the settings are a table of pairs and the message
 // is shown below as it will arrive.
-async function settings(){const [us,st,tk,opt,bi]=await Promise.all([api('/users'),api('/settings'),api('/push-tokens'),api('/push-options'),api('/backup/info').catch(()=>({data:null}))]);const d=st.data;const chan=d['push.channel']||'wechat';const tmpl=d['push.template']||'markdown';shell(`<h1>系统设置</h1><section class="panel"><h2>推送默认设置</h2><form id="settingsForm" class="toolbar"><label class="span-2">全局 PushPlus Token<input name="pushplus_token" type="password" autocomplete="new-password" placeholder="${d.pushplus_token_configured?'已配置，留空保持不变':'填写全局令牌'}"></label><label>默认发送渠道<select name="push.channel">${opt.data.channels.map(c=>`<option value="${c.value}" ${c.value===chan?'selected':''}>${esc(c.label)}${c.free?'':'（收费）'}</option>`).join('')}</select></label><label>默认消息模板<select name="push.template">${opt.data.templates.map(t=>`<option value="${t}" ${t===tmpl?'selected':''}>${t}</option>`).join('')}</select></label><label>渠道配置参数 option<input name="push.option" value="${esc(d['push.option']||'')}" placeholder="如 webhook / QQ 机器人编码"></label><label>回调地址 callbackUrl<input name="push.callback_url" value="${esc(d['push.callback_url']||'')}" placeholder="可选，异步回调发送结果"></label><label>请求超时（秒）<input name="push.timeout_seconds" type="number" min="1" max="120" value="${esc(d['push.timeout_seconds']||'15')}"></label><label>失败重试次数<input name="push.retry_limit" type="number" min="1" max="20" value="${esc(d['push.retry_limit']||'6')}"></label><label>时区<input name="timezone" value="${esc(d.timezone)}"></label><button>保存设置</button></form><p class="muted">短信（sms）和语音（voice）渠道收费：短信 1 条扣 10 积分，语音 1 条呼叫扣 30 积分。</p></section><section class="panel" style="margin-top:14px"><h2>令牌管理</h2><div class="toolbar"><button id="addToken">＋ 新增令牌</button><span class="muted">已配置 ${d.tokens_total||0} 个，启用 ${d.tokens_enabled||0} 个</span></div><div id="tokenRows">${tokenTable(tk.data)}</div></section><section class="panel" style="margin-top:14px"><h2>账号管理</h2><div class="toolbar"><button id="addUser">＋ 新增账号</button></div>${table(['账号','角色','状态','绑定令牌','首次改密','创建时间','操作'],us.data.map(u=>[esc(u.username),u.role,u.active?'启用':'停用',esc(u.push_token_name||'未绑定'),u.must_change_password?'是':'否',u.created_at,`<button class="secondary userEdit" data-id="${u.id}">管理</button>`]))}</section>${dataPanel(bi.data)}`);document.querySelector('#settingsForm').onsubmit=async e=>{e.preventDefault();const x=Object.fromEntries(new FormData(e.currentTarget));x['push.timeout_seconds']=Number(x['push.timeout_seconds']||15);x['push.retry_limit']=Number(x['push.retry_limit']||6);try{await action('/settings','PUT',x);alert('设置已保存');render()}catch(err){alert(err.message)}};document.querySelector('#addToken').onclick=()=>tokenModal(opt.data);document.querySelectorAll('.tokenEdit').forEach(b=>b.onclick=()=>tokenModal(opt.data,tk.data.find(x=>x.id==b.dataset.id)));document.querySelectorAll('.tokenTest').forEach(b=>b.onclick=()=>tokenTestModal(b.dataset.id));document.querySelectorAll('.tokenToggle').forEach(b=>b.onclick=async()=>{try{await action('/push-tokens/'+b.dataset.id+'/enabled','POST',{enabled:b.dataset.enabled==='1'?false:true});render()}catch(e){alert(e.message)}});document.querySelectorAll('.tokenDel').forEach(b=>b.onclick=async()=>{if(confirm('确定删除该令牌？被引用的令牌无法删除。')){try{await api('/push-tokens/'+b.dataset.id,{method:'DELETE'});render()}catch(e){alert(e.message)}}});document.querySelector('#addUser').onclick=()=>userModal(tk.data);document.querySelectorAll('.userEdit').forEach(b=>b.onclick=()=>userModal(tk.data,us.data.find(x=>x.id==b.dataset.id)));wireDataPanel(()=>settings())}
+async function settings(){const [us,st,tk,opt,bi]=await Promise.all([api('/users'),api('/settings'),api('/push-tokens'),api('/push-options'),api('/backup/info').catch(()=>({data:null}))]);const d=st.data;const chan=d['push.channel']||'wechat';const tmpl=d['push.template']||'markdown';shell(`<h1>系统设置</h1><section class="panel"><h2>推送默认设置</h2><form id="settingsForm" class="toolbar"><label class="span-2">全局 PushPlus Token<input name="pushplus_token" type="password" autocomplete="new-password" placeholder="${d.pushplus_token_configured?'已配置，留空保持不变':'填写全局令牌'}"></label><label>默认发送渠道<select name="push.channel">${opt.data.channels.map(c=>`<option value="${c.value}" ${c.value===chan?'selected':''}>${esc(c.label)}${c.free?'':'（收费）'}</option>`).join('')}</select></label><label>默认消息模板<select name="push.template">${opt.data.templates.map(t=>`<option value="${t}" ${t===tmpl?'selected':''}>${t}</option>`).join('')}</select></label><label>渠道配置参数 option<input name="push.option" value="${esc(d['push.option']||'')}" placeholder="如 webhook / QQ 机器人编码"></label><label>回调地址 callbackUrl<input name="push.callback_url" value="${esc(d['push.callback_url']||'')}" placeholder="可选，异步回调发送结果"></label><label>请求超时（秒）<input name="push.timeout_seconds" type="number" min="1" max="120" value="${esc(d['push.timeout_seconds']||'15')}"></label><label>失败重试次数<input name="push.retry_limit" type="number" min="1" max="20" value="${esc(d['push.retry_limit']||'6')}"></label><label>时区<input name="timezone" value="${esc(d.timezone)}"></label><button>保存设置</button></form><p class="muted">短信（sms）和语音（voice）渠道收费：短信 1 条扣 10 积分，语音 1 条呼叫扣 30 积分。</p></section><section class="panel" style="margin-top:14px"><h2>令牌管理</h2><div class="toolbar"><button id="addToken">＋ 新增令牌</button><span class="muted">已配置 ${d.tokens_total||0} 个，启用 ${d.tokens_enabled||0} 个</span></div><div id="tokenRows">${tokenTable(tk.data)}</div></section><section class="panel" style="margin-top:14px"><h2>账号管理</h2><div class="toolbar"><button id="addUser">＋ 新增账号</button></div>${table(['账号','角色','状态','绑定令牌','首次改密','创建时间','操作'],us.data.map(u=>[esc(u.username),u.role,u.active?'启用':'停用',esc(u.push_token_name||'未绑定'),u.must_change_password?'是':'否',u.created_at,`<button class="secondary userEdit" data-id="${u.id}">管理</button>`]))}</section>${dataPanel(bi.data)}`);document.querySelector('#settingsForm').onsubmit=async e=>{e.preventDefault();const x=Object.fromEntries(new FormData(e.currentTarget));x['push.timeout_seconds']=Number(x['push.timeout_seconds']||15);x['push.retry_limit']=Number(x['push.retry_limit']||6);try{await action('/settings','PUT',x);toast('设置已保存','success');render()}catch(err){toast(err.message,'error')}};document.querySelector('#addToken').onclick=()=>tokenModal(opt.data);document.querySelectorAll('.tokenEdit').forEach(b=>b.onclick=()=>tokenModal(opt.data,tk.data.find(x=>x.id==b.dataset.id)));document.querySelectorAll('.tokenTest').forEach(b=>b.onclick=()=>tokenTestModal(b.dataset.id));document.querySelectorAll('.tokenToggle').forEach(b=>b.onclick=async()=>{try{await action('/push-tokens/'+b.dataset.id+'/enabled','POST',{enabled:b.dataset.enabled==='1'?false:true});toast(b.dataset.enabled==='1'?'令牌已停用':'令牌已启用','success');render()}catch(e){toast(e.message,'error')}});document.querySelectorAll('.tokenDel').forEach(b=>b.onclick=async()=>{const ok=await confirmDialog({title:'删除令牌',message:'确定删除该令牌？被引用的令牌无法删除。',confirmText:'删除令牌',danger:true});if(!ok)return;try{await api('/push-tokens/'+b.dataset.id,{method:'DELETE'});toast('令牌已删除','success');render()}catch(e){toast(e.message,'error')}});document.querySelector('#addUser').onclick=()=>userModal(tk.data);document.querySelectorAll('.userEdit').forEach(b=>b.onclick=()=>userModal(tk.data,us.data.find(x=>x.id==b.dataset.id)));wireDataPanel(()=>settings())}
 function tokenTable(tokens){return table(['名称','类型','令牌值','群组编码','渠道','模板','状态','到期时间','备注','操作'],tokens.map(t=>[esc(t.name),t.kind==='user'?'用户令牌':t.kind==='message'?'消息令牌':'群组令牌',esc(t.token_masked||''),esc(t.topic_code||''),esc(t.channel),esc(t.template),`<span class="badge ${t.enabled?'':'warn'}">${t.enabled?'启用':'停用'}</span>`,esc(t.expires_at||''),esc(t.note||''),`<span class="row-actions"><button class="secondary tokenTest" data-id="${t.id}">测试</button><button class="secondary tokenEdit" data-id="${t.id}">编辑</button><button class="secondary tokenToggle" data-id="${t.id}" data-enabled="${t.enabled?'1':'0'}">${t.enabled?'停用':'启用'}</button><button class="danger tokenDel" data-id="${t.id}">删除</button></span>`]))}
 async function tokenModal(opt,t={}){const kinds=[['user','用户令牌'],['message','消息令牌'],['group','群组令牌']];modal(t.id?'编辑令牌':'新增令牌',[{name:'name',label:'令牌名称',required:true},{name:'kind',label:'令牌类型',type:'select',options:kinds},{name:'token',label:t.id?'令牌值（留空保持不变）':'令牌值',type:'password',required:!t.id},{name:'topic_code',label:'群组编码（群组令牌必填）'},{name:'channel',label:'发送渠道',type:'select',options:opt.channels.map(c=>[c.value,c.label+(c.free?'':'（收费）')])},{name:'template',label:'消息模板',type:'select',options:opt.templates.map(x=>[x,x])},{name:'option',label:'渠道配置参数 option'},{name:'callback_url',label:'回调地址 callbackUrl'},{name:'expires_at',label:'到期时间',type:'date'},{name:'note',label:'备注'},{name:'enabled',label:'状态',type:'select',options:[[true,'启用'],[false,'停用']]}],{...t,enabled:String(t.enabled??true),channel:t.channel||'wechat',template:t.template||'markdown',kind:t.kind||'user'},v=>{v.enabled=String(v.enabled)==='true';return action('/push-tokens'+(t.id?'/'+t.id:''),t.id?'PUT':'POST',v)})}
 async function userModal(tokens=[],u={}){const opts=[['','未绑定（使用策略或默认令牌）'],...tokens.map(t=>[t.id,t.name+(t.enabled?'':'（已停用）')])];modal(u.id?'管理账号':'新增账号',[{name:'username',label:'账号',required:!u.id},{name:'role',label:'角色',type:'select',options:[['admin','管理员'],['viewer','只读老板']]},{name:'password',label:u.id?'重置密码（留空不改）':'初始密码（至少12位）',type:'password',required:!u.id},{name:'push_token_id',label:'绑定推送令牌',type:'select',options:opts},{name:'active',label:'账号状态',type:'select',options:[[true,'启用'],[false,'停用']]}],{...u,active:String(u.active??true),push_token_id:String(u.push_token_id??'')},v=>{v.active=String(v.active)==='true';v.push_token_id=v.push_token_id?Number(v.push_token_id):0;const id=u.id;return action('/users'+(id?'/'+id:''),id?'PUT':'POST',v)})}
-function uploadFile(url){const input=document.createElement('input');input.type='file';input.accept='.xlsx';input.onchange=async()=>{const f=input.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);try{const res=await fetch('/api'+url,{method:'POST',headers:{'X-CSRF-Token':state.csrf},body:fd});const x=await res.json();if(!res.ok)throw Error(x.error?.message||'导入失败');const errors=(x.data.errors||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');const warnings=(x.data.warnings||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');alert(`导入完成：成功 ${x.data.imported} 条${warnings?'\n\n项目资料提示（已有非空内容未覆盖）：\n'+warnings:''}${errors?'\n\n失败明细：\n'+errors:''}`);render()}catch(e){alert(e.message)}};input.click()}
+function uploadFile(url){const input=document.createElement('input');input.type='file';input.accept='.xlsx';input.onchange=async()=>{const f=input.files[0];if(!f)return;const fd=new FormData();fd.append('file',f);try{const res=await fetch('/api'+url,{method:'POST',headers:{'X-CSRF-Token':state.csrf},body:fd});const x=await res.json();if(!res.ok)throw Error(x.error?.message||'导入失败');const errors=(x.data.errors||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');const warnings=(x.data.warnings||[]).map(e=>`第 ${e.row} 行：${e.message}`).join('\n');toast(`导入完成：成功 ${x.data.imported} 条${warnings?'；项目资料提示：'+warnings.replace(/\n/g,'；'):''}${errors?'；失败明细：'+errors.replace(/\n/g,'；'):''}`,'success',{duration:9000});render()}catch(e){toast(e.message,'error')}};input.click()}
 // download saves a file the server produced. It reads the response itself
 // instead of going through api(): api() turns a json answer into an object,
 // and a download needs the bytes. The backup file is json, so this is the
@@ -428,7 +558,7 @@ async function download(path,name){
     a.click();
     a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
-  }catch(e){alert(e.message)}
+  }catch(e){toast(e.message,'error')}
 }
-async function render(){if(!state.user){login();return}if(state.user.must_change_password){shell(`<h1>首次登录请修改密码</h1><form id="pw" class="form" style="max-width:420px"><label>当前密码<input name="current_password" type="password" required></label><label>新密码（至少12位）<input name="new_password" type="password" minlength="12" required></label><button>更新密码</button></form>`);document.querySelector('#pw').onsubmit=async e=>{e.preventDefault();try{await action('/password','POST',Object.fromEntries(new FormData(e.currentTarget)));state.user.must_change_password=false;render()}catch(e){alert(e.message)}};return}try{switch(state.page){case'devices':return await devices();case'strategies':return await strategies();case'logs':return await logs();case'settings':return await settings();default:return await dashboard()}}catch{}}
+async function render(){if(!state.user){login();return}if(state.user.must_change_password){shell(`<h1>首次登录请修改密码</h1><form id="pw" class="form" style="max-width:420px"><label>当前密码<input name="current_password" type="password" required></label><label>新密码（至少12位）<input name="new_password" type="password" minlength="12" required></label><button>更新密码</button></form>`);document.querySelector('#pw').onsubmit=async e=>{e.preventDefault();try{await action('/password','POST',Object.fromEntries(new FormData(e.currentTarget)));state.user.must_change_password=false;toast('密码已更新','success');render()}catch(e){toast(e.message,'error')}};return}try{switch(state.page){case'devices':return await devices();case'strategies':return await strategies();case'logs':return await logs();case'settings':return await settings();default:return await dashboard()}}catch{}}
 (async()=>{try{const r=await fetch('/api/me');if(r.ok){const x=await r.json();state.user=x.data;state.csrf=x.data.csrf_token}}catch{}render()})();

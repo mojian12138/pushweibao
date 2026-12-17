@@ -118,6 +118,7 @@
 | DB3 | SQLite 使用单连接（`MaxOpenConns(1)`）；任何持有未关闭 `rows` 或事务时不得再查询同一连接，否则会自锁 | `db.Open` 及各查询函数 | 有回归守护：`TestStrategyListWithBoundTemplateDoesNotDeadlock`；书面约定：列表查询先关闭 rows 再查金额；`Scan` 在事务前完成收件人查询，事务内只执行预编译写入 |
 | DB4 | 登录失败限流与首次启动配置/管理员初始化保持幂等或按预期限制 | `loginAllowed`、`cmd/maintenance-reminder` | 机器可检验：`TestPromptPasswordFailsAfterThreeAttempts`、`TestFirstRunWithoutCredentialsKeepsExistingAdmin`、`TestFirstRunWritesConfigAndSingleAdmin` |
 | DB5 | 迁移 009 给空 `cron_expr` 的里程碑/月度策略补上午计划：里程碑为 `0 9 * * *`，月度为该策略 `monthly_day` 当天 09:00；周期循环策略保持空表达式以使用间隔触发；迁移只执行一次并记录在 `schema_migrations` | `009_strategy_schedules.sql`、`migrate` | 机器可检验：`TestDefaultStrategiesGetExplicitMorningSchedules`、`TestDefaultMilestoneDoesNotFireAtMidnight`、`TestDefaultStrategiesExposeAnExplicitSchedule` |
+| DB6 | 迁移 010 将 001 种子策略（id 1/2/3 且名称与类型匹配）标记 `builtin=1`，用户策略保持 0；outbox 新增可空 `strategy_id` 并按 `strategy_name` 回填，删除策略时 `ON DELETE SET NULL` 保留历史记录；索引 `idx_outbox_strategy(strategy_id,id DESC)` 存在 | `010_notification_ux.sql`、`internal/scheduler/scheduler.go`、`internal/httpapi/data.go` | 机器可检验：`TestMigration010MarksBuiltinsAndBackfillsOutboxStrategyID`、`TestStrategyListCarriesBuiltinNextFiresRecipientsAndLastPush`、`TestDefaultMilestoneDoesNotFireAtMidnight`（断言新入队记录写入 `strategy_id`） |
 
 ## 11. 静态资源与前端
 
@@ -127,6 +128,9 @@
 | W2 | 时间选择使用小时/分钟下拉并通过控件 `.value` 读取；`picked()` 使用全局正则替换所有选项 | `web/static/notifications.js` | 机器可检验：`TestScheduleControlsReadTheirValues` |
 | W3 | 编辑器提供所有内置占位符按钮；页面按依赖顺序加载全部脚本 | `web/index.html`、`web/static/editor.js` | 机器可检验：`TestEditorAssetsAreServed`、`TestEditorOffersTheBuiltinMarkers` |
 | W4 | 所有策略编辑界面统一：同样的触发方式选项（每月/每周/每天/自定义 Cron/周期循环）与「推什么内容」模板选择；新增策略默认每月 1 日 09:00，编辑无时间旧策略也落到具体定时间表，不再存在无时间「窗口」模式；提示行显示「推送时间：…，下次 …」 | `web/static/notifications.js` | 机器可检验：`TestStrategyEditorIsUnifiedAndShowsTheSchedule`（静态标记守卫）；未执行真实浏览器交互 |
+| W5 | 通知页为「推送策略 / 推送模板」两个标签页，两个面板保留在 DOM 中，切换保留搜索/展开状态；策略卡片显示内置标记、触发、下次时间与未来 3 次、模板、接收人、渠道、最近推送结果，重复分钟顶部提示；预览默认折叠；模板卡片显示引用次数与引用策略，支持复制、5 份以上筛选、重置前 diff、重名校验和引用删除阻断；所有弹窗固定底部、焦点锁定、Esc、ARIA 关联与错误就地展示；全局 Toast 替代 `alert()`，删除/停用/重置保留确认；移动端控件纵排与触控尺寸 | `web/static/notifications.js`、`web/static/app.js`、`web/static/editor.js`、`web/static/strategy-editor.js`、`web/static/app.css`、`web/static/index.html` | 机器可检验：`TestNotificationUXAssets`（静态标记与禁止原生 `alert(/confirm(/prompt(`）、`TestStrategyEditorIsUnifiedAndShowsTheSchedule`、`TestScheduleControlsReadTheirValues`；未执行真实浏览器交互，斜杠/差异渲染与焦点行为为代码审查级验证 |
+| W6 | 策略触发时间由服务端计算并返回时区、`describe`、`next` 与未来 3 次 `next_fires`；策略保存拒绝每月日期 29–31 日并返回明确 1–28 提示；策略重置仅允许 `builtin=1`，重置目标与当前内置模板内容一致；测试推送响应报告实际使用的 `channel`、`token_name`、`receiver`、`recipients`、`recipients_text` | `internal/httpapi/templates.go`、`data.go`、`testtarget.go`、`preview.go` | 机器可检验：`TestCronDescribeReturnsNextThreeAndTimezone`、`TestStrategySaveRejectsMonthlyDayOutsideOneToTwentyEight`、`TestStrategyResetPreviewAndReset`、`TestStrategyTestPushReportsActualReceiver`、`TestPreviewReportsWindowCount`；未对所有 IANA 时区做穷举 |
+| W7 | 模板重名（不区分大小写）被拒绝；复制生成新的自定义模板并使用未占用名称；内置模板重置预览返回当前值与默认值；被策略引用的模板删除被拒并列出引用策略名，内置模板不可删除；所有模板可被任意策略选择 | `internal/httpapi/templates.go` | 机器可检验：`TestTemplateReferencesCopyResetPreviewAndDuplicateName`、`TestPushTemplateCRUD`；书面论证：名称唯一性查询使用 `COLLATE NOCASE`，删除前在关闭 rows 后读取引用 |
 
 ## 已知假设与验证边界
 

@@ -98,7 +98,7 @@ function templateEditor(opts){
         <p class="muted format-hint">${esc(hint)}</p>
         <label>消息标题<textarea name="title_template" rows="2" placeholder="留空使用默认标题“维保到期提醒”">${esc(title)}</textarea></label>
         <label>消息内容<textarea name="template" rows="10">${esc(content)}</textarea></label>
-        ${kind==='monthly'?`<label>汇总明细行格式<textarea name="item_template" rows="3" placeholder="每一台设备显示的一行">${esc(item)}</textarea></label>`:''}
+        <label class="item-template-row" ${kind==='monthly'?'':'hidden'}>汇总明细行格式<textarea name="item_template" rows="3" placeholder="每一台设备显示的一行">${esc(item)}</textarea></label>
         <div class="preset-row">
           <span class="muted">预设模板</span>
           <select name="preset">
@@ -183,7 +183,7 @@ async function swapFormat(root,format){
   // The device and token dialogs have no form and no kind, so they get the
   // plain reminder presets.
   const form=root.querySelector('form');
-  const kind=form?.elements?.type?.value||'milestone';
+  const kind=root._kind||form?.elements?.kind?.value||form?.elements?.type?.value||'milestone';
   const names=kind==='monthly'
     ?['monthly_body','monthly_title','monthly_item']
     :kind==='cycle'
@@ -203,12 +203,12 @@ async function swapFormat(root,format){
 async function chooseFormat(root,select,box,onBack){
   const next=select.value;
   const asked=`切换到${formatLabel(next)}格式？消息内容会被替换成该格式的预设模板。`;
-  if(!confirm(asked)){
+  if(!await confirmDialog({title:'切换消息格式',message:asked,confirmText:'切换格式'})){
     select.value=root._format||DEFAULT_FORMATS[0].value;
     return next===select.value;
   }
   if(!await swapFormat(root,next)){
-    alert('该格式没有可用的预设模板');
+    toast('该格式没有可用的预设模板','warning');
     select.value=root._format||DEFAULT_FORMATS[0].value;
     return false;
   }

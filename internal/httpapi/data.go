@@ -857,11 +857,24 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	ok(w, v)
 }
 
+// StrategyLastPush is the latest queued message of a strategy, so the
+// strategy card can show whether the last run succeeded and when.
+type StrategyLastPush struct {
+	Status    string `json:"status"`
+	At        string `json:"at"`
+	Trigger   string `json:"trigger,omitempty"`
+	Recipient string `json:"recipient,omitempty"`
+	Error     string `json:"last_error,omitempty"`
+}
+
 type Strategy struct {
-	ID             int64    `json:"id"`
-	Name           string   `json:"name"`
-	Type           string   `json:"type"`
-	Enabled        bool     `json:"enabled"`
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Enabled bool   `json:"enabled"`
+	// Builtin marks the strategies seeded by the program. They can be reset
+	// to their default settings; user-written strategies cannot.
+	Builtin        bool     `json:"builtin"`
 	Sort           int      `json:"sort_order"`
 	Offsets        []int    `json:"offsets"`
 	MonthlyDay     int      `json:"monthly_day"`
@@ -893,6 +906,29 @@ type Strategy struct {
 	// Preview is the body rendered with the sample data, so that the list
 	// shows the layout of the message instead of its source.
 	Preview string `json:"preview"`
+	// NextFire is the next time the explicit schedule fires, computed in
+	// the configured timezone. Empty for an interval-only strategy.
+	NextFire string `json:"next_fire,omitempty"`
+	// ResolvedRecipients is the concrete list of accounts the strategy
+	// reaches. An empty recipients setting means every active account, so
+	// the list is filled in for the card and the test dialog.
+	ResolvedRecipients []string `json:"resolved_recipients"`
+	// LastPush is the latest queued message this strategy produced.
+	LastPush *StrategyLastPush `json:"last_push,omitempty"`
+	// NextFires lists the next three fires of the schedule, so the card and
+	// the editor can show when it will run and warn about two strategies
+	// firing on the same minute.
+	NextFires []string `json:"next_fires"`
+	// TokenName is the name of the push token the strategy points at, for
+	// the card to show which channel it uses.
+	TokenName string `json:"token_name,omitempty"`
+	// TokenIssue explains why the chosen token cannot be used (deleted,
+	// disabled or expired), so the page can ask for a fix instead of
+	// silently falling back to another token.
+	TokenIssue string `json:"token_issue,omitempty"`
+	// RecipientIssue explains why the strategy reaches nobody or names an
+	// account that does not exist / is disabled.
+	RecipientIssue string `json:"recipient_issue,omitempty"`
 }
 
 // strategySampleBody renders the body of a strategy with the sample data, so
@@ -944,27 +980,77 @@ func sampleSummary(format, itemTemplate, month string) template.Summary {
 	}
 }
 
+// nextFireTimes returns up to n fires of a cron expression in the given
+// location, starting after now. The first item is the next fire.
+func nextFireTimes(expr string, now time.Time, loc *time.Location, n int) []string {
+	expr = strings.TrimSpace(expr)
+	if expr == "" || n <= 0 {
+		return []string{}
+	}
+	sched, err := cron.Parse(expr)
+	if err != nil {
+		return []string{}
+	}
+	out := []string{}
+	cursor := now.In(loc)
+	for i := 0; i < n; i++ {
+		fire := sched.Next(cursor)
+		if fire.IsZero() {
+			break
+		}
+		out = append(out, fire.In(loc).Format("2006-01-02 15:04"))
+		cursor = fire
+	}
+	return out
+}
+
+// tokenState is the subset of a push token the strategy list needs to tell
+// whether it can be used.
+type tokenState struct {
+	Name      string
+	Enabled   bool
+	ExpiresAt string
+}
+
+// strategyTokenIssue describes why a chosen token is unusable, empty when it
+// is fine. The scheduler falls back to the account binding or the default
+// token when the chosen one is missing or disabled, so the message names the
+// fallback rather than claiming no push will happen.
+func strategyTokenIssue(tok tokenState, found bool, today string) string {
+	if !found {
+		return "所选推送令牌不存在，将回退到账号绑定或默认令牌；请到系统设置重新选择"
+	}
+	if !tok.Enabled {
+		return "所选推送令牌已停用，将回退到账号绑定或默认令牌；请到系统设置启用该令牌或改选其他渠道"
+	}
+	expires := strings.TrimSpace(tok.ExpiresAt)
+	if expires != "" && len(expires) >= 10 && expires[:10] < today {
+		return "所选推送令牌已于 " + expires[:10] + " 过期；请到系统设置更新令牌"
+	}
+	return ""
+}
+
 func (s *Server) listStrategies(w http.ResponseWriter, r *http.Request) {
 	// The words of a bound template travel with the strategy through one
 	// LEFT JOIN. A query inside the row loop would need a second database
 	// connection while the outer rows still hold the only one, and the
 	// whole server would wait on itself.
-	rows, e := s.db.Query(`SELECT s.id,s.name,s.type,s.enabled,s.sort_order,s.offsets,s.monthly_day,s.horizon_days,s.cycle_threshold,s.cycle_interval,s.template,s.title_template,s.item_template,s.recipients,COALESCE(s.token_id,0),s.format,COALESCE(s.cron_expr,''),COALESCE(s.template_id,0),
+	rows, e := s.db.Query(`SELECT s.id,s.name,s.type,s.enabled,s.sort_order,s.offsets,s.monthly_day,s.horizon_days,s.cycle_threshold,s.cycle_interval,s.template,s.title_template,s.item_template,s.recipients,COALESCE(s.token_id,0),s.format,COALESCE(s.cron_expr,''),COALESCE(s.template_id,0),s.builtin,
 		COALESCE(t.name,''),COALESCE(t.format,''),COALESCE(t.title_template,''),COALESCE(t.body_template,''),COALESCE(t.item_template,'')
 		FROM strategies s LEFT JOIN push_templates t ON t.id=s.template_id ORDER BY s.sort_order,s.id`)
 	if e != nil {
 		errorResponse(w, e)
 		return
 	}
-	defer rows.Close()
 	out := []Strategy{}
 	for rows.Next() {
 		var x Strategy
-		var enabled int
+		var enabled, builtin int
 		var offsets, recipients string
 		var tName, tFormat, tTitle, tBody, tItem string
-		if e = rows.Scan(&x.ID, &x.Name, &x.Type, &enabled, &x.Sort, &offsets, &x.MonthlyDay, &x.Horizon, &x.CycleThreshold, &x.CycleInterval, &x.Template, &x.TitleTemplate, &x.ItemTemplate, &recipients, &x.TokenID, &x.Format, &x.CronExpr, &x.TemplateID,
+		if e = rows.Scan(&x.ID, &x.Name, &x.Type, &enabled, &x.Sort, &offsets, &x.MonthlyDay, &x.Horizon, &x.CycleThreshold, &x.CycleInterval, &x.Template, &x.TitleTemplate, &x.ItemTemplate, &recipients, &x.TokenID, &x.Format, &x.CronExpr, &x.TemplateID, &builtin,
 			&tName, &tFormat, &tTitle, &tBody, &tItem); e != nil {
+			rows.Close()
 			errorResponse(w, e)
 			return
 		}
@@ -983,11 +1069,111 @@ func (s *Server) listStrategies(w http.ResponseWriter, r *http.Request) {
 			x.ItemTemplate = tItem
 		}
 		x.Enabled = enabled == 1
+		x.Builtin = builtin == 1
 		_ = json.Unmarshal([]byte(offsets), &x.Offsets)
 		_ = json.Unmarshal([]byte(recipients), &x.Recipients)
 		x.Format = template.NormalizeFormat(x.Format)
 		x.Preview = template.RenderAsHTML(x.Format, strategySampleBody(s, x))
+		x.ResolvedRecipients = []string{}
+		x.NextFires = []string{}
 		out = append(out, x)
+	}
+	if e = rows.Err(); e != nil {
+		rows.Close()
+		errorResponse(w, e)
+		return
+	}
+	rows.Close()
+
+	// Resolve the recipient list, the next fire time and the latest push
+	// once the outer rows are closed: SQLite has a single connection here.
+	activeUsers := []string{}
+	userState := map[string]bool{}
+	userRows, err := s.db.Query(`SELECT username,active FROM users ORDER BY username,id`)
+	if err == nil {
+		for userRows.Next() {
+			var name string
+			var active int
+			if userRows.Scan(&name, &active) == nil {
+				userState[name] = active == 1
+				if active == 1 {
+					activeUsers = append(activeUsers, name)
+				}
+			}
+		}
+		userRows.Close()
+	}
+	tokens := map[int64]tokenState{}
+	tokenRows, err := s.db.Query(`SELECT id,name,enabled,COALESCE(expires_at,'') FROM push_tokens`)
+	if err == nil {
+		for tokenRows.Next() {
+			var id int64
+			var t tokenState
+			var enabled int
+			if tokenRows.Scan(&id, &t.Name, &enabled, &t.ExpiresAt) == nil {
+				t.Enabled = enabled == 1
+				tokens[id] = t
+			}
+		}
+		tokenRows.Close()
+	}
+	lastPushes := map[int64]StrategyLastPush{}
+	lastRows, err := s.db.Query(`SELECT o.strategy_id,o.status,COALESCE(NULLIF(o.sent_at,''),o.created_at),o.trigger_point,o.recipient,o.last_error
+		FROM notification_outbox o
+		JOIN (SELECT MAX(id) AS id FROM notification_outbox WHERE strategy_id IS NOT NULL GROUP BY strategy_id) latest ON latest.id=o.id`)
+	if err == nil {
+		for lastRows.Next() {
+			var id int64
+			var item StrategyLastPush
+			if lastRows.Scan(&id, &item.Status, &item.At, &item.Trigger, &item.Recipient, &item.Error) == nil {
+				lastPushes[id] = item
+			}
+		}
+		lastRows.Close()
+	}
+	loc := mustLocation(s.timezone())
+	now := time.Now().In(loc)
+	today := now.Format("2006-01-02")
+	for i := range out {
+		if len(out[i].Recipients) == 0 {
+			out[i].ResolvedRecipients = append([]string{}, activeUsers...)
+			if len(out[i].ResolvedRecipients) == 0 {
+				out[i].RecipientIssue = "没有可用的接收账号：请到系统设置启用至少一个账号，或在编辑策略中填写接收账号"
+			}
+		} else {
+			out[i].ResolvedRecipients = append([]string{}, out[i].Recipients...)
+			missing := []string{}
+			for _, name := range out[i].Recipients {
+				active, exists := userState[name]
+				if !exists {
+					missing = append(missing, name+"（不存在）")
+				} else if !active {
+					missing = append(missing, name+"（已停用）")
+				}
+			}
+			if len(missing) > 0 {
+				out[i].RecipientIssue = "以下接收账号不存在或已停用：" + strings.Join(missing, "、") + "；请修改接收账号或启用这些账号"
+			}
+		}
+		if strings.TrimSpace(out[i].CronExpr) != "" {
+			out[i].NextFires = nextFireTimes(out[i].CronExpr, now, loc, 3)
+			if len(out[i].NextFires) > 0 {
+				out[i].NextFire = out[i].NextFires[0]
+			}
+		}
+		if out[i].TokenID > 0 {
+			tok, found := tokens[out[i].TokenID]
+			if found {
+				out[i].TokenName = tok.Name
+			}
+			if issue := strategyTokenIssue(tok, found, today); issue != "" {
+				out[i].TokenIssue = issue
+			}
+		}
+		if item, ok := lastPushes[out[i].ID]; ok {
+			copyItem := item
+			out[i].LastPush = &copyItem
+		}
 	}
 	ok(w, out)
 }
@@ -997,8 +1183,13 @@ func (s *Server) saveStrategy(w http.ResponseWriter, r *http.Request, id int64, 
 		fail(w, 400, "VALIDATION", "策略名称必填")
 		return
 	}
+	x.Name = strings.TrimSpace(x.Name)
 	if x.Type != "milestone" && x.Type != "monthly" && x.Type != "cycle" {
 		fail(w, 400, "VALIDATION", "策略类型无效")
+		return
+	}
+	if x.MonthlyDay < 0 || x.MonthlyDay > 28 {
+		fail(w, 400, "VALIDATION", "每月推送日期仅支持 1-28 日，避免小月没有该日")
 		return
 	}
 	// A strategy that points at a template sends the words of that
@@ -1189,14 +1380,184 @@ func (s *Server) updateStrategy(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteStrategy(w http.ResponseWriter, r *http.Request) {
 	deleteByID(w, r, s, "strategies", "策略")
 }
-func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
-	rows, e := s.db.Query(`SELECT id,project_name,strategy_name,trigger_point,channel,recipient,message,status,last_error,created_at,sent_at,token_name,channel_detail,msg_id FROM notification_outbox ORDER BY id DESC LIMIT 500`)
+
+// strategyResetTarget is the default setting of a built-in strategy.
+type strategyResetTarget struct {
+	Name         string `json:"name"`
+	Enabled      bool   `json:"enabled"`
+	SortOrder    int    `json:"sort_order"`
+	CronExpr     string `json:"cron_expr"`
+	TemplateID   int64  `json:"template_id"`
+	TemplateName string `json:"template_name"`
+	Offsets      []int  `json:"offsets"`
+	MonthlyDay   int    `json:"monthly_day"`
+	Horizon      int    `json:"horizon_days"`
+	Threshold    int    `json:"cycle_threshold"`
+	Interval     int    `json:"cycle_interval"`
+}
+
+// strategyDefaultsFor computes what a built-in strategy of a kind resets to,
+// so the reset prompt and the reset endpoint cannot drift apart.
+func (s *Server) strategyDefaultsFor(kind string) (strategyResetTarget, string, string, string, string, error) {
+	defaults := map[string]struct {
+		name      string
+		enabled   bool
+		sortOrder int
+		cron      string
+	}{
+		"milestone": {"默认里程碑提醒", true, 10, "0 9 * * *"},
+		"monthly":   {"月度汇总", true, 20, "0 9 1 * *"},
+		"cycle":     {"周期循环提醒", false, 30, ""},
+	}[kind]
+	if defaults.name == "" {
+		return strategyResetTarget{}, "", "", "", "", fmt.Errorf("内置策略类型无效")
+	}
+	target := strategyResetTarget{
+		Name: defaults.name, Enabled: defaults.enabled, SortOrder: defaults.sortOrder,
+		CronExpr: defaults.cron, Offsets: []int{90, 60, 30, 7, 0},
+		MonthlyDay: 1, Horizon: 90, Threshold: 30, Interval: 7,
+	}
+	format := template.FormatMarkdown
+	title, body, item := defaultTemplateContent(format, kind)
+	var templateID int64
+	var tName, tFormat, tTitle, tBody, tItem string
+	if err := s.db.QueryRow(`SELECT id,name,format,title_template,body_template,item_template FROM push_templates WHERE builtin=1 AND kind=? ORDER BY id LIMIT 1`, kind).Scan(&templateID, &tName, &tFormat, &tTitle, &tBody, &tItem); err == nil {
+		format = template.NormalizeFormat(tFormat)
+		title, body, item = tTitle, tBody, tItem
+		target.TemplateID = templateID
+		target.TemplateName = tName
+	} else {
+		target.TemplateID = 0
+	}
+	return target, format, title, body, item, nil
+}
+
+// resetStrategyPreview returns the defaults a built-in strategy resets to,
+// so the confirmation can name every setting that will be restored.
+func (s *Server) resetStrategyPreview(w http.ResponseWriter, r *http.Request) {
+	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if e != nil {
+		fail(w, 400, "BAD_REQUEST", "编号无效")
+		return
+	}
+	var kind string
+	var builtin int
+	if e = s.db.QueryRow(`SELECT type,builtin FROM strategies WHERE id=?`, id).Scan(&kind, &builtin); e != nil {
+		fail(w, 404, "NOT_FOUND", "策略不存在")
+		return
+	}
+	if builtin != 1 {
+		fail(w, 400, "VALIDATION", "只有内置策略可以重置，自定义策略请手动编辑")
+		return
+	}
+	target, _, _, _, _, e := s.strategyDefaultsFor(kind)
+	if e != nil {
+		fail(w, 400, "VALIDATION", e.Error())
+		return
+	}
+	ok(w, map[string]any{"defaults": target})
+}
+
+// resetStrategy puts a built-in strategy back to the settings shipped with
+// the program. Only the seeded strategies carry builtin=1; a user-written
+// strategy is refused instead of being overwritten.
+func (s *Server) resetStrategy(w http.ResponseWriter, r *http.Request) {
+	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if e != nil {
+		fail(w, 400, "BAD_REQUEST", "编号无效")
+		return
+	}
+	var kind string
+	var builtin int
+	if e = s.db.QueryRow(`SELECT type,builtin FROM strategies WHERE id=?`, id).Scan(&kind, &builtin); e != nil {
+		fail(w, 404, "NOT_FOUND", "策略不存在")
+		return
+	}
+	if builtin != 1 {
+		fail(w, 400, "VALIDATION", "只有内置策略可以重置，自定义策略请手动编辑")
+		return
+	}
+	target, format, title, body, item, e := s.strategyDefaultsFor(kind)
+	if e != nil {
+		fail(w, 400, "VALIDATION", e.Error())
+		return
+	}
+	offsets, _ := json.Marshal(target.Offsets)
+	recipients, _ := json.Marshal([]string{})
+	res, e := s.db.Exec(`UPDATE strategies SET name=?,enabled=?,sort_order=?,offsets=?,monthly_day=?,horizon_days=?,cycle_threshold=?,cycle_interval=?,template=?,title_template=?,item_template=?,recipients=?,token_id=NULL,format=?,cron_expr=?,template_id=? WHERE id=?`,
+		target.Name, boolInt(target.Enabled), target.SortOrder, string(offsets), target.MonthlyDay, target.Horizon, target.Threshold, target.Interval, body, title, item, string(recipients), format, target.CronExpr, target.TemplateID, id)
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		fail(w, 404, "NOT_FOUND", "策略不存在")
+		return
+	}
+	s.auditMutation(r, systemlog.CategoryStrategy, "strategy_reset", "strategy", id, fmt.Sprintf("策略=%s 类型=%s 时间=%s 模板ID=%d", target.Name, kind, target.CronExpr, target.TemplateID))
+	ok(w, map[string]any{"reset": true, "name": target.Name, "type": kind, "cron_expr": target.CronExpr, "template_id": target.TemplateID, "defaults": target})
+}
+
+// listStrategyNotifications returns the push records of one strategy, so
+// the card can link straight to the messages that strategy produced.
+func (s *Server) listStrategyNotifications(w http.ResponseWriter, r *http.Request) {
+	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if e != nil || id <= 0 {
+		fail(w, 400, "BAD_REQUEST", "策略编号无效")
+		return
+	}
+	rows, e := s.db.Query(`SELECT id,COALESCE(strategy_id,0),project_name,strategy_name,trigger_point,channel,recipient,title,message,status,last_error,created_at,sent_at,token_name,channel_detail,msg_id,attempts,next_attempt
+		FROM notification_outbox WHERE strategy_id=? ORDER BY id DESC LIMIT 200`, id)
 	if e != nil {
 		errorResponse(w, e)
 		return
 	}
 	defer rows.Close()
-	cols := []string{"id", "project", "strategy", "trigger", "channel", "recipient", "message", "status", "error", "created_at", "sent_at", "token_name", "channel_detail", "msg_id"}
+	cols := []string{"id", "strategy_id", "project", "strategy", "trigger", "channel", "recipient", "title", "message", "status", "error", "created_at", "sent_at", "token_name", "channel_detail", "msg_id", "attempts", "next_attempt"}
+	out := []map[string]any{}
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptr := make([]any, len(cols))
+		for i := range vals {
+			ptr[i] = &vals[i]
+		}
+		if e = rows.Scan(ptr...); e != nil {
+			errorResponse(w, e)
+			return
+		}
+		m := map[string]any{}
+		for i, k := range cols {
+			m[k] = vals[i]
+		}
+		out = append(out, m)
+	}
+	if e = rows.Err(); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	ok(w, out)
+}
+func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
+	query := `SELECT id,COALESCE(strategy_id,0),project_name,strategy_name,trigger_point,channel,recipient,title,message,status,last_error,created_at,sent_at,token_name,channel_detail,msg_id,attempts,next_attempt FROM notification_outbox`
+	args := []any{}
+	if raw := strings.TrimSpace(r.URL.Query().Get("strategy_id")); raw != "" {
+		id, e := strconv.ParseInt(raw, 10, 64)
+		if e != nil || id <= 0 {
+			fail(w, 400, "VALIDATION", "策略编号无效")
+			return
+		}
+		query += ` WHERE strategy_id=?`
+		args = append(args, id)
+	}
+	query += ` ORDER BY id DESC LIMIT 500`
+	rows, e := s.db.Query(query, args...)
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	defer rows.Close()
+	cols := []string{"id", "strategy_id", "project", "strategy", "trigger", "channel", "recipient", "title", "message", "status", "error", "created_at", "sent_at", "token_name", "channel_detail", "msg_id", "attempts", "next_attempt"}
 	out := []map[string]any{}
 	for rows.Next() {
 		vals := make([]any, len(cols))

@@ -252,7 +252,7 @@ func (s *Server) testPushToken(w http.ResponseWriter, r *http.Request) {
 		RefID:    token.ID,
 		IP:       clientIP(r.Context()),
 	})
-	ok(w, map[string]any{"sent": true, "msg_id": res.MsgID})
+	ok(w, testPushResult(res.MsgID, s.describeTestPushTarget(r.Context(), token, nil)))
 }
 
 // pushOptions lists the templates and channels supported by PushPlus so the

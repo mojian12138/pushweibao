@@ -60,9 +60,9 @@ type previewResponse struct {
 	// HTML is the message written as html, so that the preview shows the
 	// layout of the phone instead of the source of the message.
 	HTML string `json:"html"`
-	// WindowCount reports the number of devices the window of a milestone
-	// preview holds, so the editor can show what the message covers.
-	WindowCount int `json:"window_count,omitempty"`
+	// WindowCount reports the number of devices the preview covers, so the
+	// editor can show how many devices the message will mention.
+	WindowCount int `json:"window_count"`
 }
 
 // previewStrategy renders a strategy template with real or sample data.
@@ -179,6 +179,7 @@ func (s *Server) previewStrategy(w http.ResponseWriter, r *http.Request) {
 		summary := s.summaryOfRows(req.Item, out.Format, []template.SummaryRow{{Device: d, Days: days}}, d, days)
 		out.Content = template.RenderAny(req.Content, d, days, template.MilestoneItemsForOne(out.Format, d, days), summary)
 		out.Title = template.RenderTitleSummary(req.Title, summary)
+		out.WindowCount = 1
 	}
 	if req.Item != "" {
 		out.Item = template.RenderItem(req.Item, d, days)

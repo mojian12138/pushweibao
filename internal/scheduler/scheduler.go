@@ -193,8 +193,8 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 		return err
 	}
 	defer outboxStmt.Close()
-	enqueue := func(key string, d device, strategyName, trigger string, tg target, title, msg, format string) error {
-		return enqueueExec(ctx, outboxStmt.ExecContext, key, d, strategyName, trigger, tg, title, msg, format)
+	enqueue := func(strategyID int64, key string, d device, strategyName, trigger string, tg target, title, msg, format string) error {
+		return enqueueExec(ctx, outboxStmt.ExecContext, key, strategyID, d, strategyName, trigger, tg, title, msg, format)
 	}
 	for i, x := range strategies {
 		targets := resolvedTargets[i]
@@ -323,7 +323,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				title := renderTitleSummary(x.TitleTemplate, titleSummary)
 				for _, tg := range targets {
 					key := fmt.Sprintf("mw:%d:%s:%s", x.ID, fireKey, tg.Recipient)
-					if err := enqueue(key, device{ID: rep.ID}, x.Name, trigger, tg, title, msg, x.Format); err != nil {
+					if err := enqueue(x.ID, key, device{ID: rep.ID}, x.Name, trigger, tg, title, msg, x.Format); err != nil {
 						return err
 					}
 				}
@@ -373,7 +373,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				title, msg := renderOne(x, month, h.d.asTemplateDevice(), h.days)
 				for _, tg := range targets {
 					key := fmt.Sprintf("m:%d:%d:%s:%d:%s", x.ID, h.d.ID, h.d.End, h.offset, tg.Recipient)
-					if err := enqueue(key, h.d, x.Name, fmt.Sprintf("%d 天", h.offset), tg, title, msg, x.Format); err != nil {
+					if err := enqueue(x.ID, key, h.d, x.Name, fmt.Sprintf("%d 天", h.offset), tg, title, msg, x.Format); err != nil {
 						return err
 					}
 				}
@@ -406,7 +406,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				title, msg := renderOne(x, month, d.asTemplateDevice(), days)
 				for _, tg := range targets {
 					key := fmt.Sprintf("c:%d:%d:%s:%d:%s", x.ID, d.ID, d.End, bucket, tg.Recipient)
-					if e = enqueue(key, d, x.Name, fmt.Sprintf("周期第 %d 次", bucket+1), tg, title, msg, x.Format); e != nil {
+					if e = enqueue(x.ID, key, d, x.Name, fmt.Sprintf("周期第 %d 次", bucket+1), tg, title, msg, x.Format); e != nil {
 						return e
 					}
 				}
@@ -484,7 +484,7 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 				msg := template.RenderAny(x.Template, first.Device, first.Days, items, summary)
 				title := template.RenderTitleSummary(x.TitleTemplate, summary)
 				key := fmt.Sprintf("month:%d:%s:%s", x.ID, fireKey, tg.Recipient)
-				if err = enqueue(key, device{}, x.Name, "定时汇总", tg, title, msg, x.Format); err != nil {
+				if err = enqueue(x.ID, key, device{}, x.Name, "定时汇总", tg, title, msg, x.Format); err != nil {
 					return err
 				}
 			}
@@ -597,16 +597,16 @@ func (s *Scheduler) globalToken(ctx context.Context) string {
 
 // outboxInsert is the statement that queues one message. It is kept in one
 // place so that the scan can prepare it once for every message of the scan.
-const outboxInsertSQL = `INSERT INTO notification_outbox(dedupe_key,device_id,project_name,strategy_name,trigger_point,recipient,title,message,channel,token_id,token_name,channel_detail,format) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`
+const outboxInsertSQL = `INSERT INTO notification_outbox(dedupe_key,device_id,project_name,strategy_name,trigger_point,recipient,title,message,channel,token_id,token_name,channel_detail,format,strategy_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`
 
 type execArgs func(context.Context, ...any) (sql.Result, error)
 
-func enqueueExec(ctx context.Context, exec execArgs, key string, d device, strategy, trigger string, tg target, title, msg, format string) error {
+func enqueueExec(ctx context.Context, exec execArgs, key string, strategyID int64, d device, strategy, trigger string, tg target, title, msg, format string) error {
 	channel := tg.Token.Channel
 	if channel == "" {
 		channel = "wechat"
 	}
-	_, err := exec(ctx, key, nullID(d.ID), d.Project, strategy, trigger, tg.Recipient, title, msg, channel, nullID(tg.Token.ID), tg.Token.Name, tg.Topic, format)
+	_, err := exec(ctx, key, nullID(d.ID), d.Project, strategy, trigger, tg.Recipient, title, msg, channel, nullID(tg.Token.ID), tg.Token.Name, tg.Topic, format, nullID(strategyID))
 	return err
 }
 
@@ -614,7 +614,7 @@ func (s *Scheduler) enqueue(ctx context.Context, key string, d device, strategy,
 	exec := func(ctx context.Context, args ...any) (sql.Result, error) {
 		return s.DB.ExecContext(ctx, outboxInsertSQL, args...)
 	}
-	return enqueueExec(ctx, exec, key, d, strategy, trigger, tg, title, msg, format)
+	return enqueueExec(ctx, exec, key, 0, d, strategy, trigger, tg, title, msg, format)
 }
 func nullID(id int64) any {
 	if id == 0 {

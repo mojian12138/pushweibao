@@ -1,13 +1,13 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"maintenance-reminder/internal/cron"
-	"maintenance-reminder/internal/systemlog"
 	"maintenance-reminder/internal/template"
 )
 
@@ -16,8 +16,17 @@ import (
 // template they send, so the words and the triggers can be managed apart.
 //
 // The built-in templates carry the detailed window layout the program
-// starts with; they can be viewed and copied but not deleted, so that the
-// strategies of a fresh install always have a template to point at.
+// starts with; they can be viewed, edited, copied and reset, but not
+// deleted, so that the strategies of a fresh install always have a template
+// to point at.
+
+// TemplateReference is one strategy that points at a template, so the page
+// can show where a template is used and what blocks a deletion.
+type TemplateReference struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
 
 // PushTemplate is one message template.
 type PushTemplate struct {
@@ -29,6 +38,16 @@ type PushTemplate struct {
 	BodyTemplate  string `json:"body_template"`
 	ItemTemplate  string `json:"item_template"`
 	Builtin       bool   `json:"builtin"`
+	// References counts the strategies that send this template.
+	References int `json:"references"`
+	// ReferenceStrategies names those strategies, so a delete prompt can
+	// list them instead of only saying the template is in use.
+	ReferenceStrategies []TemplateReference `json:"reference_strategies"`
+	// Default* is what a reset restores, so the editor can show a diff
+	// before anything is overwritten.
+	DefaultTitleTemplate string `json:"default_title_template"`
+	DefaultBodyTemplate  string `json:"default_body_template"`
+	DefaultItemTemplate  string `json:"default_item_template"`
 }
 
 // validTemplateKind reports whether the kind of a template is one the
@@ -37,8 +56,70 @@ func validTemplateKind(kind string) bool {
 	return kind == template.KindMilestone || kind == template.KindMonthly || kind == template.KindCycle
 }
 
-// cronDescribe names a cron expression in plain words, so the editor can
-// show what a schedule means before it is saved.
+// defaultTemplateContent returns the words a template of the kind and
+// format is reset to. The seeded built-in templates are markdown, and their
+// titles are the ones migration 005 shipped, so resetting an unchanged
+// built-in template restores exactly its original words.
+func defaultTemplateContent(format, kind string) (title, body, item string) {
+	format = template.NormalizeFormat(format)
+	if format == template.FormatMarkdown {
+		switch kind {
+		case template.KindMilestone:
+			title = "【维保提醒】剩余 {{days}} 天 · 共 {{count}} 台"
+		case template.KindMonthly:
+			title = "【月度维保汇总】{{month}}"
+		case template.KindCycle:
+			title = "【维保提醒】剩余 {{days}} 天"
+		}
+	}
+	if title == "" {
+		title = template.DefaultTitleFor(format, kind)
+	}
+	body = template.DefaultBodyFor(format, kind)
+	if kind == template.KindMonthly {
+		item = template.DefaultItemFor(format)
+	}
+	return title, body, item
+}
+
+// fillTemplateDefaults adds the reset target and the references to a
+// template view.
+func (t *PushTemplate) fillTemplateDefaults() {
+	format := template.NormalizeFormat(t.Format)
+	t.Format = format
+	t.DefaultTitleTemplate, t.DefaultBodyTemplate, t.DefaultItemTemplate = defaultTemplateContent(format, t.Kind)
+	if t.ReferenceStrategies == nil {
+		t.ReferenceStrategies = []TemplateReference{}
+	}
+	t.References = len(t.ReferenceStrategies)
+}
+
+// reflectTemplateReferences reads the strategies that point at a template
+// and fills the counts. It returns the references keyed by template id, so
+// the list can fill every template with one query.
+func (s *Server) templateReferences() (map[int64][]TemplateReference, error) {
+	out := map[int64][]TemplateReference{}
+	rows, err := s.db.Query(`SELECT COALESCE(template_id,0),id,name,enabled FROM strategies WHERE COALESCE(template_id,0)>0 ORDER BY sort_order,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var templateID int64
+		var ref TemplateReference
+		var enabled int
+		if err := rows.Scan(&templateID, &ref.ID, &ref.Name, &enabled); err != nil {
+			return nil, err
+		}
+		ref.Enabled = enabled == 1
+		out[templateID] = append(out[templateID], ref)
+	}
+	return out, rows.Err()
+}
+
+// cronDescribe names a cron expression in plain words and lists the next
+// three fires in the configured timezone, so that the editor can show what
+// a schedule means before it is saved.
 func (s *Server) cronDescribe(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Expr string `json:"expr"`
@@ -47,12 +128,36 @@ func (s *Server) cronDescribe(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
 		return
 	}
-	sched, err := cron.Parse(req.Expr)
+	expr := strings.TrimSpace(req.Expr)
+	sched, err := cron.Parse(expr)
 	if err != nil {
 		fail(w, 400, "VALIDATION", err.Error())
 		return
 	}
-	ok(w, map[string]any{"describe": cron.Describe(req.Expr), "next": sched.Next(time.Now()).Format("2006-01-02 15:04")})
+	loc := mustLocation(s.timezone())
+	now := time.Now().In(loc)
+	nextFires := []string{}
+	next := ""
+	cursor := now
+	for i := 0; i < 3; i++ {
+		fire := sched.Next(cursor)
+		if fire.IsZero() {
+			break
+		}
+		formatted := fire.In(loc).Format("2006-01-02 15:04")
+		if i == 0 {
+			next = formatted
+		}
+		nextFires = append(nextFires, formatted)
+		cursor = fire
+	}
+	ok(w, map[string]any{
+		"describe":        cron.Describe(expr),
+		"next":            next,
+		"next_fires":      nextFires,
+		"timezone":        s.timezone(),
+		"timezone_offset": now.Format("-07:00"),
+	})
 }
 
 // createTemplate writes a new template.
@@ -75,46 +180,205 @@ func (s *Server) resetTemplateHandler(w http.ResponseWriter, r *http.Request) {
 	s.resetTemplate(w, r, templateID(r))
 }
 
+// copyTemplateHandler duplicates a template as a user template, so a
+// built-in layout can be adjusted without losing the original.
+func (s *Server) copyTemplateHandler(w http.ResponseWriter, r *http.Request) {
+	id := templateID(r)
+	orig, err := s.templateByID(id)
+	if err != nil {
+		fail(w, 404, "NOT_FOUND", "模板不存在")
+		return
+	}
+	name, err := s.uniqueTemplateName(orig.Name + " 副本")
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	res, err := s.db.Exec(`INSERT INTO push_templates(name,kind,format,title_template,body_template,item_template,builtin) VALUES(?,?,?,?,?,?,0)`,
+		name, orig.Kind, orig.Format, orig.TitleTemplate, orig.BodyTemplate, orig.ItemTemplate)
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	newID, _ := res.LastInsertId()
+	created, err := s.templateByID(newID)
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	created.fillTemplateDefaults()
+	s.auditMutation(r, "strategy", "template_copied", "template", newID, fmt.Sprintf("来源模板=%d 新模板=%s", orig.ID, name))
+	ok(w, created)
+}
+
+// resetPreviewHandler returns the current and default words of a built-in
+// template, so the interface can show a diff before resetting it.
+func (s *Server) resetPreviewHandler(w http.ResponseWriter, r *http.Request) {
+	t, err := s.templateByID(templateID(r))
+	if err != nil {
+		fail(w, 404, "NOT_FOUND", "模板不存在")
+		return
+	}
+	if !t.Builtin {
+		fail(w, 400, "VALIDATION", "只有内置模板可以重置，自定义模板请直接编辑")
+		return
+	}
+	t.fillTemplateDefaults()
+	defTitle, defBody, defItem := t.DefaultTitleTemplate, t.DefaultBodyTemplate, t.DefaultItemTemplate
+	ok(w, map[string]any{
+		"id":     t.ID,
+		"name":   t.Name,
+		"kind":   t.Kind,
+		"format": t.Format,
+		"current": map[string]string{
+			"title_template": t.TitleTemplate,
+			"body_template":  t.BodyTemplate,
+			"item_template":  t.ItemTemplate,
+		},
+		"default": map[string]string{
+			"title_template": defTitle,
+			"body_template":  defBody,
+			"item_template":  defItem,
+		},
+		"references": t.ReferenceStrategies,
+	})
+}
+
+// templateByID reads one template and its references.
+func (s *Server) templateByID(id int64) (PushTemplate, error) {
+	var t PushTemplate
+	var builtin int
+	err := s.db.QueryRow(`SELECT id,name,kind,format,title_template,body_template,item_template,builtin FROM push_templates WHERE id=?`, id).
+		Scan(&t.ID, &t.Name, &t.Kind, &t.Format, &t.TitleTemplate, &t.BodyTemplate, &t.ItemTemplate, &builtin)
+	if err != nil {
+		return t, err
+	}
+	t.Builtin = builtin == 1
+	refRows, err := s.db.Query(`SELECT id,name,enabled FROM strategies WHERE template_id=? ORDER BY sort_order,id`, id)
+	if err != nil {
+		return t, err
+	}
+	t.ReferenceStrategies = []TemplateReference{}
+	for refRows.Next() {
+		var ref TemplateReference
+		var enabled int
+		if err := refRows.Scan(&ref.ID, &ref.Name, &enabled); err != nil {
+			refRows.Close()
+			return t, err
+		}
+		ref.Enabled = enabled == 1
+		t.ReferenceStrategies = append(t.ReferenceStrategies, ref)
+	}
+	if err := refRows.Err(); err != nil {
+		refRows.Close()
+		return t, err
+	}
+	refRows.Close()
+	t.fillTemplateDefaults()
+	return t, nil
+}
+
+// uniqueTemplateName appends a number until a template name is free.
+func (s *Server) uniqueTemplateName(base string) (string, error) {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "未命名模板"
+	}
+	candidate := base
+	for i := 2; i < 1000; i++ {
+		var used int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM push_templates WHERE name=? COLLATE NOCASE`, candidate).Scan(&used); err != nil {
+			return "", err
+		}
+		if used == 0 {
+			return candidate, nil
+		}
+		candidate = fmt.Sprintf("%s %d", base, i)
+	}
+	return base + " " + strconv.FormatInt(time.Now().UnixNano(), 36), nil
+}
+
 // listTemplates hands the templates to the interface, the built-in ones
-// first, then the ones the user wrote.
+// first, then the ones the user wrote. Each one carries its references and
+// the default words a reset restores.
 func (s *Server) listTemplates(w http.ResponseWriter, r *http.Request) {
 	rows, e := s.db.Query(`SELECT id,name,kind,format,title_template,body_template,item_template,builtin FROM push_templates ORDER BY builtin DESC, name, id`)
 	if e != nil {
 		errorResponse(w, e)
 		return
 	}
-	defer rows.Close()
 	out := []PushTemplate{}
 	for rows.Next() {
 		var x PushTemplate
 		var builtin int
 		if e = rows.Scan(&x.ID, &x.Name, &x.Kind, &x.Format, &x.TitleTemplate, &x.BodyTemplate, &x.ItemTemplate, &builtin); e != nil {
+			rows.Close()
 			errorResponse(w, e)
 			return
 		}
 		x.Builtin = builtin == 1
 		x.Format = template.NormalizeFormat(x.Format)
+		x.ReferenceStrategies = []TemplateReference{}
 		out = append(out, x)
+	}
+	if e = rows.Err(); e != nil {
+		rows.Close()
+		errorResponse(w, e)
+		return
+	}
+	rows.Close()
+	refs, err := s.templateReferences()
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	for i := range out {
+		if list, ok := refs[out[i].ID]; ok {
+			out[i].ReferenceStrategies = list
+		}
+		out[i].fillTemplateDefaults()
 	}
 	ok(w, out)
 }
 
 // saveTemplate writes a template back. A built-in template can be edited,
 // so that its layout can be adjusted without copying it first; deleting
-// one is refused, because the fresh installs point at it.
+// one is refused, because fresh installs point at it.
 func (s *Server) saveTemplate(w http.ResponseWriter, r *http.Request, id int64, create bool) {
 	var x PushTemplate
 	if decode(r, &x) != nil || strings.TrimSpace(x.Name) == "" {
 		fail(w, 400, "VALIDATION", "模板名称必填")
 		return
 	}
+	x.Name = strings.TrimSpace(x.Name)
+	if len([]rune(x.Name)) > 100 {
+		fail(w, 400, "VALIDATION", "模板名称不能超过 100 个字符")
+		return
+	}
 	if !validTemplateKind(x.Kind) {
 		fail(w, 400, "VALIDATION", "模板类型无效")
 		return
 	}
-	// The body of a template has to be one the strategy of the same kind
-	// can send, so the markers of the body are checked the way a strategy
-	// body is.
+	// A duplicate name makes the strategy picker ambiguous, so it is
+	// refused with a message the editor can show next to the field.
+	var duplicate int
+	if create {
+		if e := s.db.QueryRow(`SELECT COUNT(*) FROM push_templates WHERE name=? COLLATE NOCASE`, x.Name).Scan(&duplicate); e != nil {
+			errorResponse(w, e)
+			return
+		}
+	} else {
+		if e := s.db.QueryRow(`SELECT COUNT(*) FROM push_templates WHERE name=? COLLATE NOCASE AND id<>?`, x.Name, id).Scan(&duplicate); e != nil {
+			errorResponse(w, e)
+			return
+		}
+	}
+	if duplicate > 0 {
+		fail(w, 400, "VALIDATION", "模板名称已存在，请换一个名称")
+		return
+	}
+	// The body of a template has to be one the renderer knows, so markers
+	// nothing can fill are rejected here instead of reaching a phone.
 	if e := template.Validate(x.Kind, x.BodyTemplate, false); e != nil {
 		fail(w, 400, "VALIDATION", e.Error())
 		return
@@ -141,7 +405,7 @@ func (s *Server) saveTemplate(w http.ResponseWriter, r *http.Request, id int64, 
 			return
 		}
 		x.ID, _ = res.LastInsertId()
-		s.auditMutation(r, systemlog.CategoryStrategy, "template_created", "template", x.ID, "模板="+x.Name+" 类型="+x.Kind+" 格式="+x.Format)
+		s.auditMutation(r, "strategy", "template_created", "template", x.ID, "模板="+x.Name+" 类型="+x.Kind+" 格式="+x.Format)
 	} else {
 		var builtin int
 		if e := s.db.QueryRow(`SELECT builtin FROM push_templates WHERE id=?`, id).Scan(&builtin); e != nil {
@@ -160,9 +424,15 @@ func (s *Server) saveTemplate(w http.ResponseWriter, r *http.Request, id int64, 
 		}
 		x.ID = id
 		x.Builtin = builtin == 1
-		s.auditMutation(r, systemlog.CategoryStrategy, "template_updated", "template", id, "模板="+x.Name+" 类型="+x.Kind+" 格式="+x.Format)
+		s.auditMutation(r, "strategy", "template_updated", "template", id, "模板="+x.Name+" 类型="+x.Kind+" 格式="+x.Format)
 	}
-	ok(w, x)
+	created, err := s.templateByID(x.ID)
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	created.fillTemplateDefaults()
+	ok(w, created)
 }
 
 // deleteTemplate removes a template the user wrote. A built-in template is
@@ -176,23 +446,39 @@ func (s *Server) deleteTemplate(w http.ResponseWriter, r *http.Request, id int64
 		return
 	}
 	if builtin == 1 {
-		fail(w, 400, "VALIDATION", "内置模板不能删除，可以编辑或先复制一份")
+		fail(w, 400, "VALIDATION", "内置模板不能删除，可以编辑或复制一份")
 		return
 	}
-	var used int
-	if e := s.db.QueryRow(`SELECT COUNT(*) FROM strategies WHERE template_id=?`, id).Scan(&used); e != nil {
+	names := []string{}
+	rows, e := s.db.Query(`SELECT name FROM strategies WHERE template_id=? ORDER BY sort_order,id`, id)
+	if e != nil {
 		errorResponse(w, e)
 		return
 	}
-	if used > 0 {
-		fail(w, 400, "VALIDATION", "有策略正在使用该模板，先把策略改回自带模板再删除")
+	for rows.Next() {
+		var n string
+		if e = rows.Scan(&n); e != nil {
+			rows.Close()
+			errorResponse(w, e)
+			return
+		}
+		names = append(names, n)
+	}
+	if e = rows.Err(); e != nil {
+		rows.Close()
+		errorResponse(w, e)
+		return
+	}
+	rows.Close()
+	if len(names) > 0 {
+		fail(w, 400, "VALIDATION", "有策略正在使用该模板："+strings.Join(names, "、")+"。请先在策略中更换模板再删除")
 		return
 	}
 	if _, e := s.db.Exec(`DELETE FROM push_templates WHERE id=?`, id); e != nil {
 		errorResponse(w, e)
 		return
 	}
-	s.auditMutation(r, systemlog.CategoryStrategy, "template_deleted", "template", id, "模板="+name)
+	s.auditMutation(r, "strategy", "template_deleted", "template", id, "模板="+name)
 	ok(w, map[string]any{"deleted": true})
 }
 
@@ -205,21 +491,32 @@ func templateID(r *http.Request) int64 {
 
 // resetTemplate puts a built-in template back to the words the program
 // shipped with, so that an edit gone wrong can be undone without a
-// reinstall.
+// reinstall. Only built-in templates can be reset; a user template is
+// edited directly.
 func (s *Server) resetTemplate(w http.ResponseWriter, r *http.Request, id int64) {
-	var name, kind, format, title, body, item string
-	e := s.db.QueryRow(`SELECT name,kind,format,title_template,body_template,item_template FROM push_templates WHERE id=?`, id).Scan(&name, &kind, &format, &title, &body, &item)
+	var name, kind, format string
+	var builtin int
+	e := s.db.QueryRow(`SELECT name,kind,format,builtin FROM push_templates WHERE id=?`, id).Scan(&name, &kind, &format, &builtin)
 	if e != nil {
 		fail(w, 404, "NOT_FOUND", "模板不存在")
 		return
 	}
-	if _, e = s.db.Exec(`UPDATE push_templates SET title_template=?,body_template=?,item_template=? WHERE id=?`,
-		template.DefaultTitleFor(format, kind), template.DefaultBodyFor(format, kind), defaultItemForKind(format, kind), id); e != nil {
+	if builtin != 1 {
+		fail(w, 400, "VALIDATION", "只有内置模板可以重置，自定义模板请直接编辑")
+		return
+	}
+	title, body, item := defaultTemplateContent(format, kind)
+	if _, e = s.db.Exec(`UPDATE push_templates SET title_template=?,body_template=?,item_template=? WHERE id=?`, title, body, item, id); e != nil {
 		errorResponse(w, e)
 		return
 	}
-	s.auditMutation(r, systemlog.CategoryStrategy, "template_reset", "template", id, "模板="+name)
-	ok(w, map[string]any{"reset": true})
+	s.auditMutation(r, "strategy", "template_reset", "template", id, "模板="+name)
+	ok(w, map[string]any{
+		"reset":          true,
+		"title_template": title,
+		"body_template":  body,
+		"item_template":  item,
+	})
 }
 
 // defaultItemForKind returns the item line a kind carries, empty for the

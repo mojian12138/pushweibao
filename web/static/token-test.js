@@ -69,7 +69,8 @@ async function tokenTestModal(id){
     try{
       const r=await action('/push-tokens/'+id+'/test','POST',{title:d.title,content:d.content,format:formatSelect.value});
       wrap.remove();
-      alert('测试推送已发送'+(r.data&&r.data.msg_id?`，流水号 ${r.data.msg_id}`:''));
+      const target=r.data&&r.data.receiver?`；实际接收：${r.data.receiver}（${r.data.channel||'默认渠道'}）`:(r.data&&r.data.msg_id?`，流水号 ${r.data.msg_id}`:'');
+      toast('测试推送已发送'+target,'success',{duration:6000});
     }catch(e){
       const err=wrap.querySelector('.error');err.textContent=e.message;err.hidden=false;
     }
