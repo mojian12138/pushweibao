@@ -283,9 +283,17 @@ func TestNotificationUXAssets(t *testing.T) {
 	for _, marker := range []string{
 		`function toast`, `function confirmDialog`, `role="alertdialog"`, `aria-modal`,
 		`_onClose`, `focusableIn`, `e.key==='Escape'`, `登录已失效`,
+		`const tokens=tk.data||[]`, `tokens.find(x=>x.id==b.dataset.id)`,
 	} {
 		if !strings.Contains(app, marker) {
 			t.Errorf("app.js is missing %q", marker)
+		}
+	}
+	// Push configuration lives on the tokens themselves; the old global
+	// "推送默认设置" form must not come back into the settings page.
+	for _, forbidden := range []string{`推送默认设置`, `id="settingsForm"`, `name="push.channel"`, `name="timezone"`} {
+		if strings.Contains(app, forbidden) {
+			t.Errorf("app.js still carries the removed global push settings form %q", forbidden)
 		}
 	}
 	editor := fetch("editor.js")
