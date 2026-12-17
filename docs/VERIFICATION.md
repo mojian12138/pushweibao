@@ -273,3 +273,48 @@ CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/
 
 - 全部 Go 测试通过；`go vet ./...` 无输出；静态二进制构建并重启服务。
 - 验证强度：自动渲染、策略记录写入、草稿记录关联与失败记录为使用假推送端点的机器可检验集成测试；前端为静态标记契约检查、临时 Goja 语法解析通过（未写入项目依赖）与人工审查；未执行真实浏览器点击或真实 PushPlus 发送测试。上述验证不构成形式化证明。
+
+
+---
+
+## 9. 独立实例黑盒验证、并发竞态修复与迁移 011
+
+验证日期：2026-12-17。基线提交：`1833fd3`，本轮修复与测试改动在其上完成。
+
+### 黑盒验证方式
+
+- 复制生产库到临时目录 `/tmp/opencode/verify`，在隔离副本中清空令牌与旧 `push.*` 配置、停用令牌，以独立端口 `127.0.0.1:21080` 启动临时实例；生产库与本机真实 PushPlus 均未被用于发送消息。
+- 使用 Python 黑盒脚本覆盖 188 项检查：安全头、静态资源、路径穿越、登录/登出/改密、401/CSRF/角色权限矩阵、设置原子校验、用户 CRUD/停用、令牌 CRUD/掩码/引用删除保护、项目/设备 CRUD/级联/重复 SN、策略 CRUD/reset/reorder/preview/cron-describe、模板 CRUD/copy/reset/删除阻断、日志、模板与项目 Excel 导出/上传（含 32MB 限制与非法文件）、备份导出/merge/replace 恢复与安全备份下载、并发操作。
+- 首轮 187 项中 182 项通过；修复后发现的问题并更新脚本期望（路径穿越允许 301/404 清理重定向、未知字段返回 `VALIDATION`、通知记录直接返回数组）后，第二轮 188 项全部通过。
+
+### 黑盒发现并修复的真实缺陷
+
+1. **模板名称并发竞态**：原先「先查重、再插入」在并发下可创建同名模板（15 轮 × 12 并发中有 3 轮各出现 2 条同名模板）。修复：
+   - 新增迁移 `011_unique_template_names.sql`：在 `push_templates(name COLLATE NOCASE)` 上创建唯一索引 `idx_push_templates_name_nocase`。
+   - `internal/db/db.go` 新增 `prepareTemplateNames`：在迁移前（且仅当旧库存在模板表、尚无该索引时）把大小写不敏感的重名模板按 `副本`、`副本 2`… 重命名为未占用名称，已打开 rows 全部关闭后再写入，兼容单连接 SQLite。
+   - `internal/httpapi/templates.go`：创建/更新模板命中唯一索引时返回 `400 VALIDATION`「模板名称已存在，请换一个名称」；复制模板命中冲突时重新计算可用名称并重试（最多 20 次），并发复制各自得到独立名称。
+2. **重复账号名返回 500**：`createUser` 对 SQLite 唯一约束冲突返回 `400 VALIDATION`「账号名已存在」。
+3. **账号名空白/长度校验**：`createUser` 先裁剪首尾空白，再拒绝包含空白或超过 64 字符的账号名，与首次初始化提示规则一致。
+4. **更新不存在的账号静默成功**：`updateUser` 在事务内先检查账号存在，未知 id 返回 `404 NOT_FOUND`「账号不存在」。
+5. **回归测试补充**：新增 `internal/db/migration_011_test.go`（旧库重名预清理、大小写不敏感唯一索引、重复打开幂等）与 `internal/httpapi/verification_regression_test.go`（用户校验与生命周期、16 并发创建与 4 并发复制模板名称唯一、项目/设备删除级联与 404、通知重试状态、备份安全副本下载与路径校验、模板/项目/设备 Excel 模板下载与导入导出）。
+
+### 自动化验证结果
+
+```sh
+go test ./... -count=1 -coverprofile=/tmp/opencode/final-cover.out
+go vet ./...
+CGO_ENABLED=1 go test -race ./... -count=1
+# 8 个 fuzz 目标各 3s
+go test <pkg> -run '^$' -fuzz '^<FuzzName>$' -fuzztime 3s
+```
+
+- 全部普通测试通过（共 233 个 Test 函数）；`go vet ./...` 无输出；`-race` 全包通过。
+- 8 个 fuzz 目标（`FuzzParse`、`FuzzMarkdownSafety`、`FuzzRemaining`、`FuzzParseFlexibleDate`、`FuzzFlexIDUnmarshalJSON`、`FuzzParseBackup`、`FuzzNormalizeHeader`、`FuzzReadXLSX`）各自完成基线语料与 3 秒变异搜索，均 PASS，未生成仓库内 corpus 残留。
+- 覆盖率：`internal/httpapi` 75.5%（本轮由 72.2% 提升）、`internal/db` 75.5%、`internal/scheduler` 81.2%、`internal/template` 84.6%、`internal/importexport` 90.1%、`internal/cron` 91.2%、`internal/auth` 83.3%、`internal/config` 74.1%、`internal/push` 63.7%、`cmd/maintenance-reminder` 41.2%；`internal/systemlog` 无测试文件、`web` 仅为内嵌资源。
+- 前端：`TestNotificationUXAssets` 等静态契约测试继续守护设置页不再出现旧全局推送默认表单、仅保留令牌管理（`令牌管理`/`新增令牌`/`tokenTable`）、通知双标签页与 Toast/确认框/ARIA 标记；临时 Goja 解析器对全部静态 JS 做过语法解析（未写入项目依赖）。
+
+### 生产库副本迁移与只读检查
+
+- 生产库只读查询前后 SHA-256 一致（`898dc66b...`），数据为 1 用户、8 设备、3 项目、3 条维保金额、3 策略、3 模板、1 令牌、1 出站记录、43 条日志，已应用迁移 010。
+- 复制生产库到 `/tmp/opencode/prodcheck` 并清空令牌/禁用令牌后启动实例：迁移 011 成功，记录 11 条迁移，唯一索引 `idx_push_templates_name_nocase` 存在；迁移前后上述各表行数完全一致（1/8/3/3/3/3/1/1/43），模板 id 与名称不变。
+- 验证强度：黑盒、并发、迁移、备份与导入导出为机器可检验的隔离实例/集成测试；`-race`、fuzz 与覆盖率是有限搜索和抽样指标；前端为静态契约检查 + 语法解析，未执行真实浏览器 DOM/事件交互；本轮未触发真实 PushPlus 推送，也不构成形式化证明。

@@ -238,7 +238,7 @@ func TestDefaultStrategiesExposeAnExplicitSchedule(t *testing.T) {
 	}
 	want := map[string][2]string{
 		"默认里程碑提醒": {"0 9 * * *", "每天 09:00"},
-		"月度汇总":   {"0 9 1 * *", "每月 1 日 09:00"},
+		"月度汇总":    {"0 9 1 * *", "每月 1 日 09:00"},
 	}
 	for _, item := range out["data"].([]any) {
 		x := item.(map[string]any)

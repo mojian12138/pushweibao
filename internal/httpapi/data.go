@@ -1631,6 +1631,14 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "VALIDATION", "账号名必填")
 		return
 	}
+	// Login looks the account up by the trimmed name, so a name with
+	// surrounding whitespace could never be signed in to. The rules match the
+	// first-run setup prompt.
+	x.Username = strings.TrimSpace(x.Username)
+	if len(x.Username) > 64 || strings.ContainsAny(x.Username, " \t\r\n") {
+		fail(w, 400, "VALIDATION", "用户名不能包含空白且不能超过 64 个字符")
+		return
+	}
 	if x.Role != "admin" && x.Role != "viewer" {
 		fail(w, 400, "VALIDATION", "角色无效")
 		return
@@ -1642,6 +1650,10 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 	res, e := s.db.Exec(`INSERT INTO users(username,password_hash,role,must_change_password,pushplus_token,push_token_id) VALUES(?,?,?,1,?,?)`, x.Username, hash, x.Role, x.Token, nullInt(x.TokenID))
 	if e != nil {
+		if msg := strings.ToLower(e.Error()); strings.Contains(msg, "unique constraint") && strings.Contains(msg, "users.username") {
+			fail(w, 400, "VALIDATION", "账号名已存在")
+			return
+		}
 		errorResponse(w, e)
 		return
 	}
@@ -1672,6 +1684,17 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, e := s.db.Begin()
 	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	var existing int
+	if e = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id=?`, id).Scan(&existing); e == nil && existing == 0 {
+		_ = tx.Rollback()
+		fail(w, 404, "NOT_FOUND", "账号不存在")
+		return
+	}
+	if e != nil {
+		_ = tx.Rollback()
 		errorResponse(w, e)
 		return
 	}

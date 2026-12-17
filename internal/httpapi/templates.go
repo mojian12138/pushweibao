@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -189,13 +190,27 @@ func (s *Server) copyTemplateHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "NOT_FOUND", "模板不存在")
 		return
 	}
-	name, err := s.uniqueTemplateName(orig.Name + " 副本")
-	if err != nil {
-		errorResponse(w, err)
-		return
+	// The unique index is the final judge of a free name: two copies made at
+	// the same moment can pick the same candidate, so retry with the next
+	// free one instead of failing the second request.
+	var name string
+	var res sql.Result
+	for attempt := 0; attempt < 20; attempt++ {
+		name, err = s.uniqueTemplateName(orig.Name + " 副本")
+		if err != nil {
+			errorResponse(w, err)
+			return
+		}
+		res, err = s.db.Exec(`INSERT INTO push_templates(name,kind,format,title_template,body_template,item_template,builtin) VALUES(?,?,?,?,?,?,0)`,
+			name, orig.Kind, orig.Format, orig.TitleTemplate, orig.BodyTemplate, orig.ItemTemplate)
+		if err == nil {
+			break
+		}
+		if !isUniqueTemplateNameError(err) {
+			errorResponse(w, err)
+			return
+		}
 	}
-	res, err := s.db.Exec(`INSERT INTO push_templates(name,kind,format,title_template,body_template,item_template,builtin) VALUES(?,?,?,?,?,?,0)`,
-		name, orig.Kind, orig.Format, orig.TitleTemplate, orig.BodyTemplate, orig.ItemTemplate)
 	if err != nil {
 		errorResponse(w, err)
 		return
@@ -401,6 +416,10 @@ func (s *Server) saveTemplate(w http.ResponseWriter, r *http.Request, id int64, 
 	if create {
 		res, e := s.db.Exec(`INSERT INTO push_templates(name,kind,format,title_template,body_template,item_template,builtin) VALUES(?,?,?,?,?,?,0)`, x.Name, x.Kind, x.Format, x.TitleTemplate, x.BodyTemplate, x.ItemTemplate)
 		if e != nil {
+			if isUniqueTemplateNameError(e) {
+				fail(w, 400, "VALIDATION", "模板名称已存在，请换一个名称")
+				return
+			}
 			errorResponse(w, e)
 			return
 		}
@@ -414,6 +433,10 @@ func (s *Server) saveTemplate(w http.ResponseWriter, r *http.Request, id int64, 
 		}
 		res, e := s.db.Exec(`UPDATE push_templates SET name=?,kind=?,format=?,title_template=?,body_template=?,item_template=? WHERE id=?`, x.Name, x.Kind, x.Format, x.TitleTemplate, x.BodyTemplate, x.ItemTemplate, id)
 		if e != nil {
+			if isUniqueTemplateNameError(e) {
+				fail(w, 400, "VALIDATION", "模板名称已存在，请换一个名称")
+				return
+			}
 			errorResponse(w, e)
 			return
 		}
@@ -526,4 +549,12 @@ func defaultItemForKind(format, kind string) string {
 		return template.DefaultItemFor(format)
 	}
 	return ""
+}
+
+// isUniqueTemplateNameError reports whether the unique index on template
+// names rejected a write, so the handler can turn it into the same message
+// as the pre-check.
+func isUniqueTemplateNameError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") && strings.Contains(msg, "push_templates.name")
 }

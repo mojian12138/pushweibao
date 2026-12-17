@@ -73,6 +73,14 @@ func migrate(database *sql.DB) error {
 	if _, err := database.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
 		return err
 	}
+	// Migration 011 adds the case-insensitive unique index on template
+	// names. A database built before the index could already hold duplicate
+	// names (the check and the insert used to be separate statements), so
+	// rename the later copies before the index is created instead of failing
+	// the upgrade.
+	if err := prepareTemplateNames(database); err != nil {
+		return fmt.Errorf("prepare template names: %w", err)
+	}
 	entries, err := fs.Glob(migrations, "migrations/*.sql")
 	if err != nil {
 		return err
@@ -197,4 +205,70 @@ func splitSQLStatements(source string) []string {
 		statements = append(statements, source[start:])
 	}
 	return statements
+}
+
+// prepareTemplateNames renames duplicate template names (case-insensitively)
+// on a database that predates the unique index. It runs before the
+// migrations, is a no-op when the table or the index is absent/present, and
+// closes every rows handle before writing so the single SQLite connection
+// does not deadlock.
+func prepareTemplateNames(database *sql.DB) error {
+	var tableCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='push_templates'`).Scan(&tableCount); err != nil {
+		return err
+	}
+	if tableCount == 0 {
+		return nil
+	}
+	var indexCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_push_templates_name_nocase'`).Scan(&indexCount); err != nil {
+		return err
+	}
+	if indexCount > 0 {
+		return nil
+	}
+	rows, err := database.Query(`SELECT id,name FROM push_templates ORDER BY lower(name),id`)
+	if err != nil {
+		return err
+	}
+	type namedID struct {
+		id   int64
+		name string
+	}
+	var all []namedID
+	for rows.Next() {
+		var row namedID
+		if err = rows.Scan(&row.id, &row.name); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, row)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	used := map[string]bool{}
+	for _, row := range all {
+		used[strings.ToLower(strings.TrimSpace(row.name))] = true
+	}
+	seen := map[string]bool{}
+	for _, row := range all {
+		key := strings.ToLower(strings.TrimSpace(row.name))
+		if !seen[key] {
+			seen[key] = true
+			continue
+		}
+		base := strings.TrimSpace(row.name)
+		candidate := base + " 副本"
+		for i := 2; used[strings.ToLower(candidate)]; i++ {
+			candidate = fmt.Sprintf("%s 副本 %d", base, i)
+		}
+		used[strings.ToLower(candidate)] = true
+		if _, err = database.Exec(`UPDATE push_templates SET name=? WHERE id=?`, candidate, row.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

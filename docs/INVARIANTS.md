@@ -97,6 +97,7 @@
 | A3 | 除公开登录/静态资源外，所有 `/api/*` 需要登录；管理接口需要 `role == "admin"`，普通用户返回 403 | `Server` 路由表、`requireAdmin` | 机器可检验：`TestBackupRequiresAdmin`；其余路由由同一包装器保护（书面论证） |
 | A4 | 设置保存是原子的：任一字段无效时整次保存不写入任何字段；合法的 push 设置持久化并可读回 | `putSettings` | 机器可检验：`TestRejectedSettingsLeaveNothingSaved`、`TestSettingsExposePushDefaults`、`TestGlobalPushTokenSettingsAreMaskedAndUsed` |
 | A5 | 策略列表按排序值返回并拒绝非法重排列表；项目/设备变更写入系统日志 | `listStrategies`/`reorderStrategies`、`auditMutation` | 机器可检验：`TestStrategyReorderRejectsInvalidListsAndPersistsOrder`、`TestProjectMutationAppearsInSystemLog` |
+| A6 | 创建账号先裁剪首尾空白并拒绝含空白或超过 64 字符的账号名；重复账号名返回 `400 VALIDATION` 而非 500；更新不存在的账号返回 `404 NOT_FOUND`；新账号默认 `must_change_password=1`，停用账号无法登录 | `createUser`/`updateUser`（`internal/httpapi/data.go`） | 机器可检验：`TestUserManagementValidationAndLifecycle`；书面论证：用户名插入依赖 SQLite `UNIQUE` 约束兜底，错误映射区分唯一约束与其它数据库错误 |
 
 ## 9. 备份与恢复
 
@@ -108,6 +109,7 @@
 | B4 | 恢复不会锁死当前操作账号：当前登录用户的密码、管理员角色、会话保留 | `keepCurrentAccount` | 机器可检验：`TestBackupRestoreKeepsTheCurrentAccount` |
 | B5 | 备份下载按字节保存、禁用缓存，响应头 `Content-Disposition` 带 UTF-8 中文文件名，前端 `download()` 读取 `res.blob()` 与 `Content-Disposition` | `exportBackup`、`web/static/app.js` | 机器可检验：`TestDownloadReadsTheResponseBody`、`TestBackupAnswersWithADownloadName`、`TestBackupDownloadIsNotCached` |
 | B6 | 备份导出/恢复为管理员接口 | 路由 `requireAdmin` | 机器可检验：`TestBackupRequiresAdmin` |
+| B7 | 恢复前自动生成的安全备份只能按合法文件名下载，`Cache-Control: no-store`，含路径穿越或未知文件名被拒绝（400/404）；备份恢复保留当前操作账号 | `downloadSafetyBackup`（`internal/httpapi/backup.go`）、`restoreBackup` | 机器可检验：`TestDeletesRetryAndSafetyBackupDownload`、`TestBackupRestoreKeepsTheCurrentAccount` |
 
 ## 10. 数据库迁移与并发
 
@@ -119,6 +121,7 @@
 | DB4 | 登录失败限流与首次启动配置/管理员初始化保持幂等或按预期限制 | `loginAllowed`、`cmd/maintenance-reminder` | 机器可检验：`TestPromptPasswordFailsAfterThreeAttempts`、`TestFirstRunWithoutCredentialsKeepsExistingAdmin`、`TestFirstRunWritesConfigAndSingleAdmin` |
 | DB5 | 迁移 009 给空 `cron_expr` 的里程碑/月度策略补上午计划：里程碑为 `0 9 * * *`，月度为该策略 `monthly_day` 当天 09:00；周期循环策略保持空表达式以使用间隔触发；迁移只执行一次并记录在 `schema_migrations` | `009_strategy_schedules.sql`、`migrate` | 机器可检验：`TestDefaultStrategiesGetExplicitMorningSchedules`、`TestDefaultMilestoneDoesNotFireAtMidnight`、`TestDefaultStrategiesExposeAnExplicitSchedule` |
 | DB6 | 迁移 010 将 001 种子策略（id 1/2/3 且名称与类型匹配）标记 `builtin=1`，用户策略保持 0；outbox 新增可空 `strategy_id` 并按 `strategy_name` 回填，删除策略时 `ON DELETE SET NULL` 保留历史记录；索引 `idx_outbox_strategy(strategy_id,id DESC)` 存在 | `010_notification_ux.sql`、`internal/scheduler/scheduler.go`、`internal/httpapi/data.go` | 机器可检验：`TestMigration010MarksBuiltinsAndBackfillsOutboxStrategyID`、`TestStrategyListCarriesBuiltinNextFiresRecipientsAndLastPush`、`TestDefaultMilestoneDoesNotFireAtMidnight`（断言新入队记录写入 `strategy_id`） |
+| DB7 | 模板名称在数据库中大小写不敏感唯一：迁移 011 创建 `idx_push_templates_name_nocase`；打开旧库时若存在迁移前重名，先按 `副本`/`副本 N` 重命名后续副本且不撞已有名称，再建索引；迁移可重复打开且不改变数据；并发创建/复制由唯一索引最终裁决 | `011_unique_template_names.sql`、`prepareTemplateNames`（`internal/db/db.go`）、`copyTemplateHandler`/`saveTemplate`（`internal/httpapi/templates.go`） | 机器可检验：`TestMigration011DeduplicatesTemplateNamesAndAddsUniqueIndex`、`TestConcurrentTemplateCreateAndCopyKeepNamesUnique`（16 并发创建仅 1 成功、4 并发复制全部成功且名称唯一）、`TestTemplateReferencesCopyResetPreviewAndDuplicateName` |
 
 ## 11. 静态资源与前端
 
@@ -130,8 +133,9 @@
 | W4 | 所有策略编辑界面统一：同样的触发方式选项（每月/每周/每天/自定义 Cron/周期循环）与「推什么内容」模板选择；新增策略默认每月 1 日 09:00，编辑无时间旧策略也落到具体定时间表，不再存在无时间「窗口」模式；提示行显示「推送时间：…，下次 …」 | `web/static/notifications.js` | 机器可检验：`TestStrategyEditorIsUnifiedAndShowsTheSchedule`（静态标记守卫）；未执行真实浏览器交互 |
 | W5 | 通知页为「推送策略 / 推送模板」两个标签页，两个面板保留在 DOM 中，切换保留搜索/展开状态；策略卡片显示内置标记、触发、下次时间与未来 3 次、模板、接收人、渠道、最近推送结果，重复分钟顶部提示；预览默认折叠；模板卡片显示引用次数与引用策略，支持复制、5 份以上筛选、重置前 diff、重名校验和引用删除阻断；所有弹窗固定底部、焦点锁定、Esc、ARIA 关联与错误就地展示；全局 Toast 替代 `alert()`，删除/停用/重置保留确认；移动端控件纵排与触控尺寸 | `web/static/notifications.js`、`web/static/app.js`、`web/static/editor.js`、`web/static/strategy-editor.js`、`web/static/app.css`、`web/static/index.html` | 机器可检验：`TestNotificationUXAssets`（静态标记与禁止原生 `alert(/confirm(/prompt(`）、`TestStrategyEditorIsUnifiedAndShowsTheSchedule`、`TestScheduleControlsReadTheirValues`；未执行真实浏览器交互，斜杠/差异渲染与焦点行为为代码审查级验证 |
 | W6 | 策略触发时间由服务端计算并返回时区、`describe`、`next` 与未来 3 次 `next_fires`；策略保存拒绝每月日期 29–31 日并返回明确 1–28 提示；策略重置仅允许 `builtin=1`，重置目标与当前内置模板内容一致；测试推送响应报告实际使用的 `channel`、`token_name`、`receiver`、`recipients`、`recipients_text` | `internal/httpapi/templates.go`、`data.go`、`testtarget.go`、`preview.go` | 机器可检验：`TestCronDescribeReturnsNextThreeAndTimezone`、`TestStrategySaveRejectsMonthlyDayOutsideOneToTwentyEight`、`TestStrategyResetPreviewAndReset`、`TestStrategyTestPushReportsActualReceiver`、`TestPreviewReportsWindowCount`；未对所有 IANA 时区做穷举 |
-| W7 | 模板重名（不区分大小写）被拒绝；复制生成新的自定义模板并使用未占用名称；内置模板重置预览返回当前值与默认值；被策略引用的模板删除被拒并列出引用策略名，内置模板不可删除；所有模板可被任意策略选择 | `internal/httpapi/templates.go` | 机器可检验：`TestTemplateReferencesCopyResetPreviewAndDuplicateName`、`TestPushTemplateCRUD`；书面论证：名称唯一性查询使用 `COLLATE NOCASE`，删除前在关闭 rows 后读取引用 |
+| W7 | 模板重名（不区分大小写）被拒绝；并发创建只成功一个、并发复制各自生成未占用名称；内置模板重置预览返回当前值与默认值；被策略引用的模板删除被拒并列出引用策略名，内置模板不可删除；所有模板可被任意策略选择 | `internal/httpapi/templates.go`、`internal/db/migrations/011_unique_template_names.sql` | 机器可检验：`TestTemplateReferencesCopyResetPreviewAndDuplicateName`、`TestPushTemplateCRUD`、`TestConcurrentTemplateCreateAndCopyKeepNamesUnique`、`TestMigration011DeduplicatesTemplateNamesAndAddsUniqueIndex`；书面论证：应用层 `COLLATE NOCASE` 预检查 + SQLite 唯一索引兜底，复制冲突时最多重试 20 次 |
 | W8 | 主界面「测试推送」请求 `POST /strategies/{id}/test`（`auto_render:true` 或标题与正文均为空）时，服务端用策略绑定的实时模板与真实设备按预览逻辑渲染触发时会发送的标题/正文，响应含 `title`、`content`、`window_count`、`record_id`；策略主界面测试与编辑界面「测试当前内容」（携带 `strategy_id`）都以状态 `sent` 或 `failed` 写入 `notification_outbox` 并关联 `strategy_id`、`trigger_point`、令牌/渠道/接收人/流水号，成功测试写入 `sent_at` 与 `msg_id`，失败测试写入 `last_error`；新草稿策略无 `strategy_id` 时仅写系统日志 | `internal/httpapi/import.go`、`preview.go`、`testtarget.go`、`web/static/strategy-editor.js`、`web/static/notifications.js` | 机器可检验：`TestStrategyCardTestPushRendersRealMessageAndRecords`、`TestDraftStrategyTestPushRecordsAgainstExistingStrategy`、`TestFailedStrategyTestPushIsRecorded`、`TestStrategyTestPushReportsActualReceiver`、`TestStrategyTestPushUsesTheEditedTemplate`、`TestNotificationUXAssets`；无真实浏览器交互测试 |
+| W9 | 系统设置页不再展示「推送默认设置」/全局 Token 表单，只保留令牌管理、账号管理与数据备份恢复；旧数据库中的 `push.*` 设置与全局 Token 后端仍兼容读取、掩码返回并被调度使用 | `web/static/app.js`、`internal/httpapi/data.go`、`internal/push` | 机器可检验：`TestNotificationUXAssets`（禁止旧表单标记、守卫 `令牌管理`/`新增令牌`/`tokenTable`）、`TestSettingsExposePushDefaults`、`TestGlobalPushTokenSettingsAreMaskedAndUsed`、`TestRejectedSettingsLeaveNothingSaved`；前端为静态契约检查 |
 
 ## 已知假设与验证边界
 
@@ -140,4 +144,5 @@
 3. **cron 时区与夏令时**：`Next`/`Matches` 按传入时间的 Location 计算；对不存在/重复的本地时间依赖 Go `time.Date` 的规范化行为，未对全部 IANA 时区的 DST 跳变做穷举测试。
 4. **数据库约束是最终防线**：部分唯一性（项目内/单采 SN）、外键级联/置空、金额非负等依赖 SQLite schema；普通测试覆盖典型路径，未穷举所有并发事务交错。
 5. **性能基准是单机微基准**：`go test -bench` 受机器负载影响；文档中的数字只代表本机同一环境下的相对变化，不是服务等级承诺。
-6. **前端检查是静态标记检查**：`static_test.go` 只确认内嵌 JS 包含关键代码片段，不执行真实浏览器交互；未引入 Node/浏览器运行时测试。
+6. **前端检查以静态标记检查为主**：`static_test.go` 确认内嵌 JS 包含关键代码片段并禁止原生阻塞对话框与旧全局推送表单，临时 Goja 解析器仅做语法解析（未写入项目依赖）；本机无 Node/浏览器运行时，未执行真实 DOM/事件交互、焦点锁定、差异渲染或移动端布局的自动化验证。
+7. **并发与迁移验证是有限实例测试**：模板唯一性在 SQLite 单连接 + 唯一索引下由数据库最终裁决，并发回归覆盖 16 路创建与 4 路复制及 15×12 黑盒压测，但未穷举所有分布式/多进程交错；迁移 011 的旧库重名清理有专门测试与生产副本验证，均不构成形式化证明。

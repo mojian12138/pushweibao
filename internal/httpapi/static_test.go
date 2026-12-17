@@ -284,6 +284,7 @@ func TestNotificationUXAssets(t *testing.T) {
 		`function toast`, `function confirmDialog`, `role="alertdialog"`, `aria-modal`,
 		`_onClose`, `focusableIn`, `e.key==='Escape'`, `登录已失效`,
 		`const tokens=tk.data||[]`, `tokens.find(x=>x.id==b.dataset.id)`,
+		`function tokenTable`, `令牌管理`, `新增令牌`,
 	} {
 		if !strings.Contains(app, marker) {
 			t.Errorf("app.js is missing %q", marker)
