@@ -94,7 +94,8 @@ async function strategies(){
     xs=xsRes.data||[];ts=tsRes.data||[];tokens=tkRes.data||[];users=usersRes.data||[];
   }catch(e){
     if(e.status===401)return;
-    page.innerHTML=`<div class="error" role="alert">加载通知页面失败：${esc(e.message)} <button class="secondary" onclick="render()">重试</button></div>`;
+    page.innerHTML=`<div class="error" role="alert">加载通知页面失败：${esc(e.message)} <button class="secondary retry-render">重试</button></div>`;
+    page.querySelector('.retry-render')?.addEventListener('click',()=>render());
     return;
   }
   const tokenName=id=>{

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"maintenance-reminder/internal/config"
@@ -85,38 +87,196 @@ func scanDelay(now time.Time, interval time.Duration) time.Duration {
 	return interval
 }
 
+// deliverInterval is how often the outbox is drained between scans. The
+// scan decides what to send; delivery retries and newly due retries do not
+// need to wait for the next hourly scan.
+const deliverInterval = 15 * time.Second
+
+// Run starts two independent loops: one computes which reminders are due and
+// one drains the outbox. Previously a slow batch of 50 pushes (each with a
+// 15s timeout) delayed the next scan, and a scan failure prevented retries
+// from being attempted at all.
 func (s *Scheduler) Run(ctx context.Context) {
 	interval := time.Duration(s.Config.ReminderScanInterval)
-	for {
-		if err := s.Scan(ctx); err != nil {
-			log.Printf("reminder scan: %v", err)
+	if err := s.Cleanup(ctx); err != nil {
+		log.Printf("retention cleanup: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		lastCleanup := time.Now()
+		for {
+			if err := s.scanWithCatchUp(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("reminder scan: %v", err)
+			}
+			if time.Since(lastCleanup) >= time.Hour {
+				if err := s.Cleanup(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("retention cleanup: %v", err)
+				}
+				lastCleanup = time.Now()
+			}
+			timer := time.NewTimer(scanDelay(time.Now(), interval))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
-		if err := s.Deliver(ctx); err != nil {
+	}()
+	go func() {
+		defer wg.Done()
+		if err := s.Deliver(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("notification delivery: %v", err)
 		}
-		timer := time.NewTimer(scanDelay(time.Now(), interval))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		ticker := time.NewTicker(deliverInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.Deliver(ctx); err != nil && ctx.Err() == nil {
+					log.Printf("notification delivery: %v", err)
+				}
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// scanWithCatchUp catches up scheduled fires missed while the process was
+// down, limited by ReminderCatchUpWindow, and then scans the current minute.
+// The first run on a database without a recorded scan time only scans now,
+// so deploying this version cannot replay an unbounded backlog.
+func (s *Scheduler) scanWithCatchUp(ctx context.Context) error {
+	tz := s.globalTimezone(ctx)
+	if strings.TrimSpace(tz) == "" {
+		tz = "Asia/Shanghai"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return err
+	}
+	now := s.clock().In(loc)
+	var previous string
+	_ = s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='scheduler.last_scan_at'`).Scan(&previous)
+	if previous != "" && time.Duration(s.Config.ReminderCatchUpWindow) > 0 {
+		if prev, e := time.Parse(time.RFC3339, previous); e == nil {
+			if err = s.catchUpFires(ctx, prev.In(loc), now); err != nil {
+				return err
+			}
 		}
 	}
+	return s.scanAt(ctx, now, true)
+}
+
+// activeCronSchedules returns the parsed cron expressions of the enabled
+// strategies, so the catch-up loop can skip minutes on which nothing fires.
+func (s *Scheduler) activeCronSchedules(ctx context.Context) ([]*cron.Schedule, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT name,cron_expr FROM strategies WHERE enabled=1 AND trim(COALESCE(cron_expr,''))<>''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*cron.Schedule{}
+	for rows.Next() {
+		var name, expr string
+		if err = rows.Scan(&name, &expr); err != nil {
+			return nil, err
+		}
+		sched, e := cron.Parse(expr)
+		if e != nil {
+			// An invalid expression makes Scan report it; do not block
+			// catch-up for every other strategy because of one row.
+			continue
+		}
+		out = append(out, sched)
+	}
+	return out, rows.Err()
+}
+
+func (s *Scheduler) catchUpFires(ctx context.Context, previous, now time.Time) error {
+	window := time.Duration(s.Config.ReminderCatchUpWindow)
+	if window <= 0 {
+		return nil
+	}
+	nowMinute := now.Truncate(time.Minute)
+	start := previous.Truncate(time.Minute).Add(time.Minute)
+	earliest := nowMinute.Add(-window).Truncate(time.Minute)
+	if start.Before(earliest) {
+		start = earliest
+	}
+	if !start.Before(nowMinute) {
+		return nil
+	}
+	schedules, err := s.activeCronSchedules(ctx)
+	if err != nil || len(schedules) == 0 {
+		return err
+	}
+	for fireTime := start; fireTime.Before(nowMinute); fireTime = fireTime.Add(time.Minute) {
+		matched := false
+		for _, sched := range schedules {
+			if sched.Matches(fireTime) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if err = s.scanAt(ctx, fireTime, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Cleanup removes expired sessions and, when RetentionDays is configured,
+// trims old logs, attempts and sent outbox rows so a long-running install
+// does not grow without bound.
+func (s *Scheduler) Cleanup(ctx context.Context) error {
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at<=?`, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return err
+	}
+	days := s.Config.RetentionDays
+	if days <= 0 {
+		return nil
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02 15:04:05")
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM notification_attempts WHERE attempted_at < ?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM system_logs WHERE created_at < ?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, `DELETE FROM notification_outbox WHERE status='sent' AND sent_at<>'' AND sent_at < ?`, cutoff); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Scheduler) Scan(ctx context.Context) error {
+	return s.scanAt(ctx, s.clock(), true)
+}
+
+func (s *Scheduler) scanAt(ctx context.Context, at time.Time, record bool) error {
 	// Recover only expired delivery leases; do not reset requests still in flight.
 	if _, err := s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='failed',last_error='投递租约过期，等待重试',next_attempt=CURRENT_TIMESTAMP WHERE status='sending' AND next_attempt<=CURRENT_TIMESTAMP`); err != nil {
 		return err
 	}
-	if timezone := s.globalTimezone(ctx); timezone != "" {
+	if timezone := s.globalTimezone(ctx); strings.TrimSpace(timezone) != "" {
 		s.Config.Timezone = timezone
+	}
+	if strings.TrimSpace(s.Config.Timezone) == "" {
+		s.Config.Timezone = "Asia/Shanghai"
 	}
 	loc, err := time.LoadLocation(s.Config.Timezone)
 	if err != nil {
 		return err
 	}
-	now := s.clock().In(loc)
+	now := at.In(loc)
 	today := now.Format("2006-01-02")
 	// The month goes into the titles and the summaries alike.
 	month := now.Format("2006-01")
@@ -493,8 +653,13 @@ func (s *Scheduler) Scan(ctx context.Context) error {
 	if err = outboxStmt.Close(); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('scheduler.last_scan_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, today); err != nil {
-		return err
+	if record {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('scheduler.last_scan_date',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, today); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES('scheduler.last_scan_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, now.UTC().Format(time.RFC3339)); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -720,7 +885,9 @@ func absDays(n int) int {
 }
 
 func (s *Scheduler) Deliver(ctx context.Context) error {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,recipient,title,message,COALESCE(token_id,0),attempts,format,strategy_name,trigger_point,project_name,token_name,channel_detail FROM notification_outbox WHERE status IN ('pending','failed') AND next_attempt<=CURRENT_TIMESTAMP AND (attempts < ? OR last_error NOT LIKE '已达到重试上限%') ORDER BY id LIMIT 50`, retryLimitOf(s.pushDefaults(ctx)["retry_limit"]))
+	defaults := s.pushDefaults(ctx)
+	retryLimit := retryLimitOf(defaults["retry_limit"])
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,recipient,title,message,COALESCE(token_id,0),attempts,format,strategy_name,trigger_point,project_name,token_name,channel_detail FROM notification_outbox WHERE status IN ('pending','failed') AND next_attempt<=CURRENT_TIMESTAMP AND (attempts < ? OR last_error NOT LIKE '已达到重试上限%') AND last_error NOT LIKE '永久错误%' ORDER BY id LIMIT 50`, retryLimit)
 	if err != nil {
 		return err
 	}
@@ -738,82 +905,178 @@ func (s *Scheduler) Deliver(ctx context.Context) error {
 		return err
 	}
 	rows.Close()
-	store := push.NewStore(s.DB)
-	defaults := s.pushDefaults(ctx)
-	client := s.clientWithTimeout(timeoutSeconds(defaults["timeout_seconds"]))
-	retryLimit := retryLimitOf(defaults["retry_limit"])
-	for _, x := range items {
-		// A message that has already been tried as often as allowed is left
-		// alone instead of being retried forever. It is parked far enough in
-		// the future that the scan does not pick it up again straight away.
-		if x.Attempts >= retryLimit {
-			detail := fmt.Sprintf("已达到重试上限 %d 次，不再自动重试", retryLimit)
-			if _, e := s.DB.ExecContext(ctx, `UPDATE notification_outbox SET last_error=? WHERE id=? AND attempts>=? AND status IN ('pending','failed')`, detail, x.ID, retryLimit); e != nil {
-				return e
-			}
-			s.logOutbox(x, "push_abandoned", systemlog.LevelError, detail)
-			continue
-		}
-		leaseSeconds := int64(timeoutSeconds(defaults["timeout_seconds"]) / time.Second)
-		leaseSeconds = leaseSeconds*50 + 60
-		result, e := s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='sending',attempts=attempts+1,next_attempt=datetime('now','+' || ? || ' seconds') WHERE id=? AND status IN ('pending','failed') AND attempts < ?`, leaseSeconds, x.ID, retryLimit)
-		if e != nil {
-			return e
-		}
-		n, _ := result.RowsAffected()
-		if n == 0 {
-			continue
-		}
-		token, topic := s.resolveToken(ctx, store, x.To, x.TokenID)
-		// The format of the strategy decides how the message is written, so
-		// it wins over the template of the token. A message that was queued
-		// before the format existed falls back to the token and the default.
-		pushTemplate := firstNonEmpty(x.Format, token.Template, defaults["template"])
-		msg := push.Message{
-			Token:       token.Token,
-			Title:       firstNonEmpty(x.Title, DefaultTitle),
-			Content:     x.Message,
-			Template:    pushTemplate,
-			Channel:     pick(token.Channel, defaults["channel"]),
-			Option:      pick(token.Option, defaults["option"]),
-			CallbackURL: pick(token.CallbackURL, defaults["callback_url"]),
-			Topic:       topic,
-		}
-		if token.Token == "" {
-			msg.Token = s.globalToken(ctx)
-		}
-		res, sendErr := client.Send(ctx, msg)
-		success := sendErr == nil
-		detail := ""
-		code := ""
-		if sendErr != nil {
-			detail = sendErr.Error()
-			var apiErr *push.APIError
-			if errors.As(sendErr, &apiErr) {
-				code = strconv.Itoa(apiErr.Code)
-			}
-		}
-		_, attemptErr := s.DB.ExecContext(ctx, `INSERT INTO notification_attempts(outbox_id,succeeded,detail,code) VALUES(?,?,?,?)`, x.ID, boolInt(success), detail, code)
-		if attemptErr != nil {
-			return attemptErr
-		}
-		if success {
-			_, e = s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='sent',sent_at=CURRENT_TIMESTAMP,last_error='',msg_id=?,token_name=? WHERE id=?`, res.MsgID, token.Name, x.ID)
-		} else {
-			_, e = s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='failed',last_error=?,token_name=?,next_attempt=datetime('now', '+' || MIN(attempts*5,360) || ' minutes') WHERE id=?`, detail, token.Name, x.ID)
-		}
-		if e != nil {
-			return e
-		}
-		x.Attempts++
-		x.TokenName = token.Name
-		x.Channel = msg.Channel
-		x.Topic = topic
-		x.Code = code
-		x.MsgID = res.MsgID
-		s.logDeliver(x, msg, success, detail)
+	if len(items) == 0 {
+		return nil
 	}
+	store := push.NewStore(s.DB)
+	client := s.clientWithTimeout(timeoutSeconds(defaults["timeout_seconds"]))
+	// A bounded worker pool lets several slow PushPlus requests run in
+	// parallel without opening an unbounded number of connections or
+	// overwhelming a small server. SQLite serialises the state updates.
+	workers := 4
+	if len(items) < workers {
+		workers = len(items)
+	}
+	jobs := make(chan outboxItem)
+	var wg sync.WaitGroup
+	var firstErr error
+	var errMu sync.Mutex
+	setErr := func(e error) {
+		if e == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		errMu.Unlock()
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for x := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				setErr(s.deliverItem(ctx, x, store, client, defaults, retryLimit))
+			}
+		}()
+	}
+	for _, x := range items {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return ctx.Err()
+		case jobs <- x:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return firstErr
+}
+
+func (s *Scheduler) deliverItem(ctx context.Context, x outboxItem, store *push.Store, client *push.Client, defaults map[string]string, retryLimit int) error {
+	// A message that has already been tried as often as allowed is left
+	// alone instead of being retried forever. It is parked far enough in
+	// the future that the scan does not pick it up again straight away.
+	if x.Attempts >= retryLimit {
+		detail := fmt.Sprintf("已达到重试上限 %d 次，不再自动重试", retryLimit)
+		if _, e := s.DB.ExecContext(ctx, `UPDATE notification_outbox SET last_error=? WHERE id=? AND attempts>=? AND status IN ('pending','failed')`, detail, x.ID, retryLimit); e != nil {
+			return e
+		}
+		s.logOutbox(x, "push_abandoned", systemlog.LevelError, detail)
+		return nil
+	}
+	leaseSeconds := int64(timeoutSeconds(defaults["timeout_seconds"]) / time.Second)
+	leaseSeconds = leaseSeconds*50 + 60
+	result, e := s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='sending',attempts=attempts+1,next_attempt=datetime('now','+' || ? || ' seconds') WHERE id=? AND status IN ('pending','failed') AND attempts < ?`, leaseSeconds, x.ID, retryLimit)
+	if e != nil {
+		return e
+	}
+	n, _ := result.RowsAffected()
+	if n == 0 {
+		return nil
+	}
+	token, topic := s.resolveToken(ctx, store, x.To, x.TokenID)
+	// The format of the strategy decides how the message is written, so
+	// it wins over the template of the token. A message that was queued
+	// before the format existed falls back to the token and the default.
+	pushTemplate := firstNonEmpty(x.Format, token.Template, defaults["template"])
+	msg := push.Message{
+		Token:       token.Token,
+		Title:       firstNonEmpty(x.Title, DefaultTitle),
+		Content:     x.Message,
+		Template:    pushTemplate,
+		Channel:     pick(token.Channel, defaults["channel"]),
+		Option:      pick(token.Option, defaults["option"]),
+		CallbackURL: pick(token.CallbackURL, defaults["callback_url"]),
+		Topic:       topic,
+	}
+	if token.Token == "" {
+		msg.Token = s.globalToken(ctx)
+	}
+	res, sendErr := client.Send(ctx, msg)
+	success := sendErr == nil
+	detail := ""
+	code := ""
+	if sendErr != nil {
+		detail = sendErr.Error()
+		var apiErr *push.APIError
+		if errors.As(sendErr, &apiErr) {
+			code = strconv.Itoa(apiErr.Code)
+		}
+	}
+	_, attemptErr := s.DB.ExecContext(ctx, `INSERT INTO notification_attempts(outbox_id,succeeded,detail,code) VALUES(?,?,?,?)`, x.ID, boolInt(success), detail, code)
+	if attemptErr != nil {
+		return attemptErr
+	}
+	permanent := sendErr != nil && isPermanentPushError(sendErr)
+	if success {
+		_, e = s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='sent',sent_at=CURRENT_TIMESTAMP,last_error='',msg_id=?,token_name=? WHERE id=?`, res.MsgID, token.Name, x.ID)
+	} else if permanent {
+		// A bad token, a rejected payload or a disabled account will fail
+		// identically on every retry. Park it with a clear marker so it no
+		// longer consumes retry slots; an administrator can still press
+		// retry after fixing the configuration.
+		_, e = s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='failed',last_error=?,token_name=?,next_attempt=datetime('now','+10 years') WHERE id=?`, "永久错误："+detail, token.Name, x.ID)
+		detail = "永久错误：" + detail
+	} else {
+		delay := retryDelaySeconds(x.Attempts + 1)
+		_, e = s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='failed',last_error=?,token_name=?,next_attempt=datetime('now', '+' || ? || ' seconds') WHERE id=?`, detail, token.Name, delay, x.ID)
+	}
+	if e != nil {
+		return e
+	}
+	x.Attempts++
+	x.TokenName = token.Name
+	x.Channel = msg.Channel
+	x.Topic = topic
+	x.Code = code
+	x.MsgID = res.MsgID
+	s.logDeliver(x, msg, success, detail)
 	return nil
+}
+
+// retryDelaySeconds returns the backoff before the next delivery attempt:
+// five minutes per failed attempt up to six hours, plus or minus 20%
+// jitter so many messages failing together do not all retry in one burst.
+func retryDelaySeconds(attempts int) int64 {
+	if attempts < 1 {
+		attempts = 1
+	}
+	base := int64(attempts) * 5 * 60
+	if base > 360*60 {
+		base = 360 * 60
+	}
+	spread := base / 5
+	if spread <= 0 {
+		return base
+	}
+	return base - spread + rand.Int63n(2*spread+1)
+}
+
+// isPermanentPushError classifies failures that configuration changes or a
+// human action are needed to fix. Transient network errors, 5xx responses
+// and PushPlus rate limiting remain retryable.
+func isPermanentPushError(err error) bool {
+	var apiErr *push.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case 302, 401, 403, 600, 805, 888, 903, 905, 999:
+			return true
+		}
+		return false
+	}
+	var httpErr *push.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case 400, 401, 403, 404, 405, 413, 422:
+			return true
+		}
+	}
+	return false
 }
 
 type outboxItem struct {

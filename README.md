@@ -19,18 +19,22 @@ go mod tidy
 go test ./...
 go vet ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
-CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
-CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o maintenance-reminder ./cmd/maintenance-reminder
+# 或一次构建全部平台并生成校验和：
+make release VERSION=v1.0.0   # 产物在 dist/，含 SHA256SUMS
 ```
+
+发布前可运行 `sha256sum -c SHA256SUMS` 校验下载的二进制。CI 会执行格式检查、`go vet`、普通测试、`-race` 测试、静态构建与 `govulncheck` 依赖漏洞扫描（当前扫描发现与升级路线见 `docs/VERIFICATION.md`）。
 
 ## 启动
 
 ```sh
+cp config.example.yaml config.yaml && chmod 600 config.yaml
 ./maintenance-reminder -config ./config.yaml
 ```
 
-Linux/macOS 首次启动均会创建或更新配置指定的数据库。移动部署时停止服务后，将可执行文件、`config.yaml` 和 `.db` 文件一起复制；配置中的数据库使用相对路径时以配置文件目录为基准。SQLite 使用 DELETE journal，保持单数据库文件交付。备份接口使用 SQLite `VACUUM INTO` 生成一致快照。
+诊断参数：`-version` 打印版本；`-check-config` 校验配置文件与证书路径后退出。启动日志为 JSON 格式，写入标准错误输出。
+
+Linux/macOS 首次启动均会创建或更新配置指定的数据库。移动部署时停止服务后，将可执行文件、`config.yaml`、`.db` 文件和 `maintenance.key` 一起复制（主密钥请与数据库分开备份）；配置中的数据库使用相对路径时以配置文件目录为基准。SQLite 使用 DELETE journal，保持单数据库文件交付。备份接口使用 SQLite `VACUUM INTO` 生成一致快照；应用迁移前会自动在数据库旁生成权限 0600 的快照。推送令牌使用 AES-256-GCM 加密存储（主密钥来自 `MAINTENANCE_SECRET_KEY` 或 `maintenance.key`），丢失密钥需重新录入令牌。恢复演练步骤见 [`docs/RESTORE_DRILL.md`](docs/RESTORE_DRILL.md)。
 
 ## 账号与通知
 

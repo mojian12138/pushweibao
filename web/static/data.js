@@ -27,7 +27,12 @@ function dataPanel(info) {
         <div class="toolbar">
           <button id="dataExport">下载备份文件</button>
         </div>
-        <p class="muted small">建议保存在网盘或另一台电脑上。文件名带下载时间，不会覆盖之前的备份。</p>
+        <p class="muted small">建议保存在网盘或另一台电脑上。文件名带下载时间，不会覆盖之前的备份。备份内含 SHA-256 校验和，恢复时会自动校验完整性。</p>
+        <div class="toolbar">
+          <input id="exportPassword" type="password" minlength="8" placeholder="备份密码（至少 8 位）" autocomplete="new-password">
+          <button id="dataExportEncrypted" class="secondary">下载加密备份</button>
+        </div>
+        <p class="muted small">加密备份保存为 .mrbak，需要用同一密码才能恢复；请妥善保管密码，忘记后无法找回。</p>
       </div>
       <div class="backup-card">
         <h3>② 恢复数据</h3>
@@ -36,10 +41,13 @@ function dataPanel(info) {
           <label class="radio"><input type="radio" name="restoreMode" value="replace" checked><span><strong>覆盖恢复</strong><em>先清空现有数据，再写入备份里的内容。适合换电脑、重装或数据被改乱。</em></span></label>
           <label class="radio"><input type="radio" name="restoreMode" value="merge"><span><strong>合并恢复</strong><em>保留现有数据，只补上备份里没有的记录。适合把旧备份里的设备补进来。</em></span></label>
         </div>
-        <div class="toolbar">
-          <button id="dataImport">选择备份文件并恢复</button>
+        <div id="dataDrop" class="restore-drop">
+          <div class="toolbar">
+            <button id="dataImport">选择备份文件并恢复</button>
+          </div>
+          <p class="muted small">也可以把备份文件直接拖到这里。</p>
         </div>
-        <p class="muted small">覆盖恢复前，系统会自动把当前数据另存一份，放在服务器数据库旁边的 backups 目录，选错文件也能找回。</p>
+        <p class="muted small">支持明文 .json 和加密 .mrbak 备份。覆盖恢复前，系统会自动把当前数据另存一份（仅本机管理员可读），放在服务器数据库旁边的 backups 目录，选错文件也能找回。</p>
       </div>
     </div>
     ${safety.length ? `<div class="safety-list">
@@ -68,12 +76,116 @@ function wireDataPanel(onRestored) {
   const exportButton = document.querySelector('#dataExport');
   if (exportButton) exportButton.onclick = () => download('/backup');
 
+  const encryptedButton = document.querySelector('#dataExportEncrypted');
+  if (encryptedButton) encryptedButton.onclick = () => exportEncryptedBackup();
+
   const importButton = document.querySelector('#dataImport');
-  if (importButton) importButton.onclick = () => pickBackupFile(onRestored);
+  if (importButton) importButton.onclick = event => { event.stopPropagation(); pickBackupFile(onRestored); };
+
+  const drop = document.querySelector('#dataDrop');
+  if (drop) {
+    const highlight = on => drop.classList.toggle('dragging', on);
+    drop.addEventListener('dragenter', event => { event.preventDefault(); highlight(true); });
+    drop.addEventListener('dragover', event => { event.preventDefault(); highlight(true); });
+    drop.addEventListener('dragleave', event => { if (!drop.contains(event.relatedTarget)) highlight(false); });
+    drop.addEventListener('drop', event => {
+      event.preventDefault();
+      highlight(false);
+      const file = event.dataTransfer?.files?.[0];
+      if (file) handleBackupFile(file, onRestored);
+      else toast('没有检测到备份文件，请重新选择。','error');
+    });
+  }
 
   document.querySelectorAll('.safetyDownload').forEach(button => {
     button.onclick = () => download('/backup/safety/' + encodeURIComponent(button.dataset.name), button.dataset.name);
   });
+}
+
+// isEncryptedBackup recognises the binary header of an encrypted export
+// without loading the whole file into memory.
+async function isEncryptedBackup(file) {
+  const head = new Uint8Array(await file.slice(0, 7).arrayBuffer());
+  return head.length === 7 && String.fromCharCode(...head) === 'MRBAK1\n';
+}
+
+// askBackupPassword collects the password of an encrypted file in a proper
+// modal dialog. It resolves to null when cancelled.
+function askBackupPassword() {
+  return new Promise(resolve => {
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-backdrop';
+    wrap.innerHTML = `<section class="modal"><h2>输入备份密码</h2>
+      <form class="form"><label>备份密码<input name="password" type="password" autocomplete="off" autofocus required></label>
+      <p class="muted small">请输入导出这个加密备份时设置的密码，忘记后无法找回。</p>
+      <div class="actions"><button type="button" class="secondary cancel">取消</button><button>继续</button></div></form></section>`;
+    let done = false;
+    const finish = value => { if (done) return; done = true; wrap.remove(); resolve(value); };
+    wrap._onClose = () => finish(null);
+    document.body.append(wrap);
+    wrap.querySelector('.cancel').onclick = () => finish(null);
+    wrap.querySelector('form').onsubmit = e => {
+      e.preventDefault();
+      const value = wrap.querySelector('input').value;
+      if (!value) { toast('请输入备份密码','error'); return; }
+      finish(value);
+    };
+  });
+}
+
+// inspectBackup asks the server to decrypt the header of an encrypted file
+// and return its metadata, so the confirmation can still show what it holds.
+async function inspectBackupFile(file, password) {
+  const body = new FormData();
+  body.append('file', file);
+  body.append('password', password);
+  const res = await fetch('/api/backup/inspect', { method: 'POST', headers: { 'X-CSRF-Token': state.csrf }, body });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) throw Error(out.error?.message || '无法读取加密备份，请检查密码');
+  return out.data || {};
+}
+
+// exportEncryptedBackup posts the password and saves the returned binary.
+async function exportEncryptedBackup() {
+  const input = document.querySelector('#exportPassword');
+  const password = input ? input.value : '';
+  if (password.trim().length < 8) {
+    toast('请先填写至少 8 位的备份密码','error');
+    input?.focus();
+    return;
+  }
+  try {
+    const res = await fetch('/api/backup/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
+      body: JSON.stringify({ password }),
+    });
+    if (!res.ok) {
+      let message = '加密备份失败：' + res.status;
+      if ((res.headers.get('content-type') || '').includes('json')) {
+        try { const out = await res.json(); message = out.error?.message || message; } catch {}
+      }
+      throw Error(message);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const utfName = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+    const plainName = /filename="?([^";]+)"?/i.exec(disposition);
+    let suggested = '';
+    try { suggested = utfName ? decodeURIComponent(utfName[1]) : (plainName ? plainName[1] : ''); } catch {}
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = suggested || 'maintenance-backup.mrbak';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (input) input.value = '';
+    toast('加密备份已生成，正在下载','success');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
 }
 
 // pickBackupFile asks for a file, shows what it holds and only then restores
@@ -82,31 +194,52 @@ function wireDataPanel(onRestored) {
 function pickBackupFile(onRestored) {
   const input = document.createElement('input');
   input.type = 'file';
-  input.accept = '.json,application/json';
-  input.onchange = async () => {
+  input.accept = '.json,.mrbak,application/json,application/octet-stream';
+  input.onchange = () => {
     const file = input.files[0];
-    if (!file) return;
-    let parsed;
-    try {
-      parsed = JSON.parse(await file.text());
-    } catch (e) {
-      toast('这个文件不是有效的备份文件，可能没有下载完整。','error');
-      return;
-    }
-    const meta = parsed && parsed.meta;
-    if (!meta || meta.format !== 'maintenance-reminder-backup') {
-      toast('这个文件不是本系统导出的备份文件，请选择文件名以“维保备份”开头的文件。','error');
-      return;
-    }
-    const mode = document.querySelector('input[name=restoreMode]:checked')?.value || 'replace';
-    if (!await confirmRestore(file, meta, mode)) return;
-    await runRestore(file, mode, onRestored);
+    if (file) handleBackupFile(file, onRestored);
   };
   input.click();
 }
 
+// handleBackupFile inspects a chosen or dropped file, asks for its password
+// when needed and confirms before anything is written.
+async function handleBackupFile(file, onRestored) {
+  let encrypted = false;
+  let password = '';
+  let meta = null;
+  try {
+    encrypted = await isEncryptedBackup(file);
+    if (encrypted) {
+      password = await askBackupPassword();
+      if (password === null) return;
+      const inspected = await inspectBackupFile(file, password);
+      meta = inspected.source;
+    } else {
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch (e) {
+        toast('这个文件不是有效的备份文件，可能没有下载完整。','error');
+        return;
+      }
+      meta = parsed && parsed.meta;
+    }
+  } catch (e) {
+    toast(e.message || '无法读取备份文件，请检查密码或文件是否完整','error');
+    return;
+  }
+  if (!meta || meta.format !== 'maintenance-reminder-backup') {
+    toast('这个文件不是本系统导出的备份文件，请选择文件名以“维保备份”开头的文件。','error');
+    return;
+  }
+  const mode = document.querySelector('input[name=restoreMode]:checked')?.value || 'replace';
+  if (!await confirmRestore(file, meta, mode, encrypted)) return;
+  await runRestore(file, mode, onRestored, password);
+}
+
 // confirmRestore describes the file in words and asks for a confirmation.
-async function confirmRestore(file, meta, mode) {
+async function confirmRestore(file, meta, mode, encrypted = false) {
   const counts = meta.counts || {};
   const lines = Object.entries(counts).map(([table, n]) => `  ${BACKUP_LABELS[table] || table}：${n}`).join('\n');
   const head = mode === 'replace'
@@ -115,7 +248,7 @@ async function confirmRestore(file, meta, mode) {
   const escLine = text => esc(text).replace(/\n/g, '<br>');
   return confirmDialog({
     title: '确认恢复备份',
-    html: `<p>${escLine(`备份文件：${file.name}`)}</p><p>${escLine(`备份时间：${meta.created_at || '未知'}\n由账号：${meta.created_by || '未知'} 导出`)}</p><p>${escLine(`文件内容：\n${lines}`)}</p><p class="confirm-warning">${escLine(head)}</p><p>确定继续吗？</p>`,
+    html: `<p>${escLine(`备份文件：${file.name}`)}${encrypted ? ' <span class="badge">已加密</span>' : ''}</p><p>${escLine(`备份时间：${meta.created_at || '未知'}\n由账号：${meta.created_by || '未知'} 导出`)}</p><p>${escLine(`文件内容：\n${lines}`)}</p><p class="confirm-warning">${escLine(head)}</p><p>确定继续吗？</p>`,
     confirmText: '继续恢复',
     danger: mode === 'replace',
   });
@@ -134,10 +267,11 @@ const BACKUP_LABELS = {
 };
 
 // runRestore uploads the file and reports what came back.
-async function runRestore(file, mode, onRestored) {
+async function runRestore(file, mode, onRestored, password = '') {
   const body = new FormData();
   body.append('file', file);
   body.append('mode', mode);
+  if (password) body.append('password', password);
   const button = document.querySelector('#dataImport');
   const label = button ? button.textContent : '';
   if (button) {

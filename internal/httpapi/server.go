@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"maintenance-reminder/internal/auth"
@@ -20,12 +19,11 @@ import (
 )
 
 type Server struct {
-	db     *sql.DB
-	dbPath string
-	cfg    config.Config
-	assets fs.FS
-	mu     sync.Mutex
-	fails  map[string][]time.Time
+	db      *sql.DB
+	dbPath  string
+	cfg     config.Config
+	assets  fs.FS
+	limiter *loginLimiter
 	// logger records the events that the log page shows.
 	logger *systemlog.Logger
 }
@@ -54,13 +52,14 @@ const userKey contextKey = "user"
 const remoteAddrKey contextKey = "remote_addr"
 
 func New(database *sql.DB, dbPath string, cfg config.Config) *Server {
-	return &Server{db: database, dbPath: dbPath, cfg: cfg, assets: assets.FS(), fails: map[string][]time.Time{}, logger: &systemlog.Logger{DB: database}}
+	return &Server{db: database, dbPath: dbPath, cfg: cfg, assets: assets.FS(), limiter: newLoginLimiter(), logger: &systemlog.Logger{DB: database}}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, envelope{OK: true, Data: map[string]string{"status": "ok"}})
+	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/health/live", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, envelope{OK: true, Data: map[string]string{"status": "ok"}})
 	})
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.Handle("POST /api/logout", s.requireUser(http.HandlerFunc(s.logout)))
@@ -129,10 +128,13 @@ func (s *Server) Handler() http.Handler {
 	// without a tool on the server.
 	mux.Handle("GET /api/backup", s.requireAdmin(http.HandlerFunc(s.exportBackup)))
 	mux.Handle("POST /api/backup/restore", s.requireAdmin(http.HandlerFunc(s.importBackup)))
+	mux.Handle("POST /api/backup/inspect", s.requireAdmin(http.HandlerFunc(s.inspectBackup)))
 	mux.Handle("GET /api/backup/info", s.requireAdmin(http.HandlerFunc(s.backupInfo)))
 	mux.Handle("GET /api/backup/safety/{name}", s.requireAdmin(http.HandlerFunc(s.downloadSafetyBackup)))
+	mux.Handle("POST /api/backup/export", s.requireAdmin(http.HandlerFunc(s.exportEncryptedBackup)))
+	mux.Handle("GET /api/system/status", s.requireAdmin(http.HandlerFunc(s.systemStatus)))
 	mux.Handle("GET /", s.static())
-	return securityHeaders(mux)
+	return s.securityHeaders(s.requestContext(s.recoverPanics(mux)))
 }
 
 func (s *Server) static() http.Handler {
@@ -160,16 +162,24 @@ func (s *Server) static() http.Handler {
 	})
 }
 
-func securityHeaders(next http.Handler) http.Handler {
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		// Inline styles are allowed, because a message is written with them:
 		// the phone shows a message by its own style attributes, so the
 		// preview must keep them to look like the message. Scripts stay
-		// limited to the files of the program.
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
+		// limited to the files of the program; inline event handlers are
+		// therefore forbidden and caught by the static tests.
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		if s.isHTTPS(r) {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -206,7 +216,9 @@ func (s *Server) requireUser(next http.Handler) http.Handler {
 			}
 		}
 		ctx := context.WithValue(r.Context(), userKey, u)
-		ctx = context.WithValue(ctx, remoteAddrKey, r.RemoteAddr)
+		if _, ok := ctx.Value(remoteAddrKey).(string); !ok {
+			ctx = context.WithValue(ctx, remoteAddrKey, s.clientIP(r))
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -239,11 +251,7 @@ func (s *Server) session(r *http.Request) (User, string, error) {
 	return u, csrf, nil
 }
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	ip := r.RemoteAddr
-	if !s.loginAllowed(ip) {
-		fail(w, 429, "LOGIN_THROTTLED", "登录尝试过多，请稍后再试")
-		return
-	}
+	ip := s.clientIP(r)
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -252,17 +260,24 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "BAD_REQUEST", "请求格式错误")
 		return
 	}
+	username := strings.TrimSpace(req.Username)
+	if !s.limiter.allow(ip, username) {
+		s.log().Record(systemlog.Entry{Level: systemlog.LevelWarn, Category: systemlog.CategoryAuth, Action: "login_throttled", Message: "登录尝试过多，已暂时限制", Detail: "账号=" + username, Actor: username, IP: ip})
+		fail(w, 429, "LOGIN_THROTTLED", "登录尝试过多，请稍后再试")
+		return
+	}
 	var u User
 	var hash string
 	var active int
-	err := s.db.QueryRow(`SELECT id,username,role,must_change_password,password_hash,active FROM users WHERE username=?`, strings.TrimSpace(req.Username)).Scan(&u.ID, &u.Username, &u.Role, &u.MustChangePassword, &hash, &active)
+	err := s.db.QueryRow(`SELECT id,username,role,must_change_password,password_hash,active FROM users WHERE username=?`, username).Scan(&u.ID, &u.Username, &u.Role, &u.MustChangePassword, &hash, &active)
 	if err != nil || active != 1 || !auth.CheckPassword(hash, req.Password) {
-		s.recordFailure(ip)
-		s.log().Record(systemlog.Entry{Level: systemlog.LevelWarn, Category: systemlog.CategoryAuth, Action: "login_failed", Message: "登录失败", Detail: "账号=" + strings.TrimSpace(req.Username), Actor: strings.TrimSpace(req.Username), IP: ip})
+		s.limiter.fail(ip, username)
+		s.log().Record(systemlog.Entry{Level: systemlog.LevelWarn, Category: systemlog.CategoryAuth, Action: "login_failed", Message: "登录失败", Detail: "账号=" + username, Actor: username, IP: ip})
 		fail(w, 401, "INVALID_CREDENTIALS", "账号或密码错误")
 		return
 	}
-	s.clearFailures(ip)
+	s.limiter.succeed(ip, username)
+	_, _ = s.db.Exec(`DELETE FROM sessions WHERE expires_at<=?`, time.Now().UTC().Format(time.RFC3339))
 	token, err := auth.RandomToken(32)
 	if err != nil {
 		fail(w, 500, "INTERNAL", "无法创建会话")
@@ -316,31 +331,49 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "WEAK_PASSWORD", e.Error())
 		return
 	}
-	if _, e = s.db.Exec(`UPDATE users SET password_hash=?,must_change_password=0 WHERE id=?`, next, u.ID); e != nil {
+	token, e := auth.RandomToken(32)
+	if e != nil {
 		fail(w, 500, "INTERNAL", "密码更新失败")
 		return
 	}
-	ok(w, map[string]bool{"changed": true})
-}
-func (s *Server) loginAllowed(ip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cut := time.Now().Add(-15 * time.Minute)
-	kept := s.fails[ip][:0]
-	for _, t := range s.fails[ip] {
-		if t.After(cut) {
-			kept = append(kept, t)
-		}
+	csrf, e := auth.RandomToken(24)
+	if e != nil {
+		fail(w, 500, "INTERNAL", "密码更新失败")
+		return
 	}
-	s.fails[ip] = kept
-	return len(kept) < 10
+	expires := auth.Expiry(time.Now(), s.cfg.HTTP.SessionHours).UTC()
+	if s.cfg.HTTP.SessionHours <= 0 {
+		expires = auth.Expiry(time.Now(), 12).UTC()
+	}
+	tx, e := s.db.Begin()
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	defer tx.Rollback()
+	if _, e = tx.Exec(`UPDATE users SET password_hash=?,must_change_password=0 WHERE id=?`, next, u.ID); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	// Changing the password revokes every other session, including sessions
+	// on other devices. The current client receives a fresh cookie and CSRF
+	// token so it stays signed in without keeping the old credential.
+	if _, e = tx.Exec(`DELETE FROM sessions WHERE user_id=?`, u.ID); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	if _, e = tx.Exec(`INSERT INTO sessions(token_hash,user_id,csrf_token,expires_at) VALUES(?,?,?,?)`, auth.TokenHash(token), u.ID, csrf, expires.Format(time.RFC3339)); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	if e = tx.Commit(); e != nil {
+		errorResponse(w, e)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "maintenance_session", Value: token, Path: "/", HttpOnly: true, Secure: s.cfg.HTTP.SecureCookie, SameSite: http.SameSiteStrictMode, Expires: expires})
+	s.log().Record(systemlog.Entry{Level: systemlog.LevelInfo, Category: systemlog.CategoryAuth, Action: "password_changed", Message: "用户修改密码，已撤销其他会话", Actor: u.Username, RefType: "user", RefID: u.ID, IP: clientIP(r.Context())})
+	ok(w, map[string]any{"changed": true, "csrf_token": csrf})
 }
-func (s *Server) recordFailure(ip string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.fails[ip] = append(s.fails[ip], time.Now())
-}
-func (s *Server) clearFailures(ip string) { s.mu.Lock(); defer s.mu.Unlock(); delete(s.fails, ip) }
 func errorResponse(w http.ResponseWriter, err error) {
 	log.Printf("request failed: %v", err)
 	fail(w, 500, "INTERNAL", "操作失败")

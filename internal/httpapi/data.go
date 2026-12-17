@@ -14,6 +14,7 @@ import (
 	"maintenance-reminder/internal/auth"
 	"maintenance-reminder/internal/cron"
 	"maintenance-reminder/internal/push"
+	"maintenance-reminder/internal/secrets"
 	"maintenance-reminder/internal/systemlog"
 	"maintenance-reminder/internal/template"
 )
@@ -290,7 +291,7 @@ func resolveDeviceProject(ctx context.Context, tx *sql.Tx, d *Device) error {
 			}
 		}
 	} else if name != "" {
-		e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&projectID)
+		e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE lower(trim(name))=lower(?) ORDER BY id LIMIT 1`, name).Scan(&projectID)
 		if e == sql.ErrNoRows {
 			projectID, e = insertProject(ctx, tx, name, info)
 			if e != nil {
@@ -361,6 +362,17 @@ func trimProjectFields(p *Project) {
 	p.PartnerContact = strings.TrimSpace(p.PartnerContact)
 	p.PartnerPhone = strings.TrimSpace(p.PartnerPhone)
 }
+
+// isUniqueProjectNameError reports whether the case-insensitive project
+// name index rejected a duplicate.
+func isUniqueProjectNameError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") && strings.Contains(msg, "projects.name")
+}
+
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	var p Project
 	if decode(r, &p) != nil || strings.TrimSpace(p.Name) == "" {
@@ -371,6 +383,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	res, err := s.db.Exec(`INSERT INTO projects(name,customer,contact,customer_phone,notes,contract_no,owner,partner_type,partner_company,partner_contact,partner_phone) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		p.Name, p.Customer, p.Contact, p.CustomerPhone, p.Notes, p.ContractNo, p.Owner, p.PartnerType, p.PartnerCompany, p.PartnerContact, p.PartnerPhone)
 	if err != nil {
+		if isUniqueProjectNameError(err) {
+			fail(w, 400, "VALIDATION", "项目名称已存在")
+			return
+		}
 		errorResponse(w, err)
 		return
 	}
@@ -389,6 +405,10 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	res, err := s.db.Exec(`UPDATE projects SET name=?,customer=?,contact=?,customer_phone=?,notes=?,contract_no=?,owner=?,partner_type=?,partner_company=?,partner_contact=?,partner_phone=? WHERE id=?`,
 		p.Name, p.Customer, p.Contact, p.CustomerPhone, p.Notes, p.ContractNo, p.Owner, p.PartnerType, p.PartnerCompany, p.PartnerContact, p.PartnerPhone, id)
 	if err != nil {
+		if isUniqueProjectNameError(err) {
+			fail(w, 400, "VALIDATION", "项目名称已存在")
+			return
+		}
 		errorResponse(w, err)
 		return
 	}
@@ -1648,7 +1668,12 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "WEAK_PASSWORD", e.Error())
 		return
 	}
-	res, e := s.db.Exec(`INSERT INTO users(username,password_hash,role,must_change_password,pushplus_token,push_token_id) VALUES(?,?,?,1,?,?)`, x.Username, hash, x.Role, x.Token, nullInt(x.TokenID))
+	storedToken, e := secrets.Encrypt(x.Token)
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	res, e := s.db.Exec(`INSERT INTO users(username,password_hash,role,must_change_password,pushplus_token,push_token_id) VALUES(?,?,?,1,?,?)`, x.Username, hash, x.Role, storedToken, nullInt(x.TokenID))
 	if e != nil {
 		if msg := strings.ToLower(e.Error()); strings.Contains(msg, "unique constraint") && strings.Contains(msg, "users.username") {
 			fail(w, 400, "VALIDATION", "账号名已存在")
@@ -1705,17 +1730,36 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 		_, e = tx.Exec(`UPDATE users SET role=? WHERE id=?`, x.Role, id)
 	}
 	if e == nil && x.Token != nil {
-		_, e = tx.Exec(`UPDATE users SET pushplus_token=? WHERE id=?`, *x.Token, id)
+		storedToken := *x.Token
+		if storedToken != "" {
+			storedToken, e = secrets.Encrypt(storedToken)
+		}
+		if e == nil {
+			_, e = tx.Exec(`UPDATE users SET pushplus_token=? WHERE id=?`, storedToken, id)
+		}
 	}
 	if e == nil && x.TokenID != nil {
 		_, e = tx.Exec(`UPDATE users SET push_token_id=? WHERE id=?`, nullInt(*x.TokenID), id)
+	}
+	revokeSessions := false
+	if x.Active != nil && !*x.Active {
+		revokeSessions = true
 	}
 	if e == nil && x.Password != "" {
 		var h string
 		h, e = auth.HashPassword(x.Password)
 		if e == nil {
 			_, e = tx.Exec(`UPDATE users SET password_hash=?,must_change_password=1 WHERE id=?`, h, id)
+			revokeSessions = true
 		}
+	}
+	if e == nil && revokeSessions {
+		// Disabling an account or resetting its password must end every
+		// session that was issued with the old credential, including
+		// sessions on other devices. The role check already refuses a
+		// disabled account, but deleting the sessions also frees them and
+		// ensures a reset password cannot be bypassed by a stolen cookie.
+		_, e = tx.Exec(`DELETE FROM sessions WHERE user_id=?`, id)
 	}
 	if e != nil {
 		_ = tx.Rollback()

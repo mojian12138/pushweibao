@@ -146,3 +146,18 @@
 5. **性能基准是单机微基准**：`go test -bench` 受机器负载影响；文档中的数字只代表本机同一环境下的相对变化，不是服务等级承诺。
 6. **前端检查以静态标记检查为主**：`static_test.go` 确认内嵌 JS 包含关键代码片段并禁止原生阻塞对话框与旧全局推送表单，临时 Goja 解析器仅做语法解析（未写入项目依赖）；本机无 Node/浏览器运行时，未执行真实 DOM/事件交互、焦点锁定、差异渲染或移动端布局的自动化验证。
 7. **并发与迁移验证是有限实例测试**：模板唯一性在 SQLite 单连接 + 唯一索引下由数据库最终裁决，并发回归覆盖 16 路创建与 4 路复制及 15×12 黑盒压测，但未穷举所有分布式/多进程交错；迁移 011 的旧库重名清理有专门测试与生产副本验证，均不构成形式化证明。
+
+## 12. 安全、凭据与可靠性（本轮加固）
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| S1 | 推送令牌（令牌表与用户绑定字段）新写入值使用 AES-256-GCM 信封 `enc:v1:`；无密钥时保持旧明文兼容；配置密钥后旧明文在启动时事务迁移，解密失败不静默清空；数据库、备份目录、安全副本、主密钥与锁文件权限分别为 0600/0700/0600 | `internal/secrets`、`internal/push/store.go`、`internal/httpapi/data.go`、`internal/httpapi/backup.go`、`internal/instance` | 机器可检验：`secrets_test.go`、`store_secrets_test.go`、`backup_enhancements_test.go`、`startup_safety_test.go`、`lock_unix_test.go`；隔离副本验证旧明文令牌变为 `enc:v1:` 且重启可解密读取 |
+| S2 | 同一数据库只允许一个运行实例：非阻塞 `flock` 失败立即退出，释放锁保留锁文件，避免双实例重复推送 | `internal/instance/lock_unix.go`、`cmd/maintenance-reminder/main.go` | 机器可检验：`lock_unix_test.go`；隔离副本启动第二实例退出码 1 |
+| S3 | 数据库拒绝高于程序支持版本的 schema；有待执行迁移时先生成 0600 快照，保留最近 5 份 | `internal/db/db.go` | 机器可检验：`startup_safety_test.go`；迁移前快照在临时目录实例验证 |
+| S4 | 项目名称按 `lower(trim(name))` 唯一：迁移 012 建索引，旧库重复项重命名为「副本」保留设备归属；接口冲突返回 400 | `internal/db/migrations/012_unique_project_names.sql`、`internal/db/db.go`、`internal/httpapi/data.go` | 机器可检验：`startup_safety_test.go`、`verification_regression_test.go`；生产副本迁移前后行数一致 |
+| S5 | 备份 JSON 含整文件 SHA-256 校验（兼容旧无校验和文件），篡改被拒；加密 `.mrbak` 使用 Argon2id 派生 + AES-256-GCM，密码错误/截断/篡改被拒且不改数据；安全副本名唯一、0600，安全下载只允许白名单文件名格式 | `internal/httpapi/backup.go`、`web/static/data.js` | 机器可检验：`backup_enhancements_test.go`、`backup_test.go`、`TestStaticAssetsAvoidInlineHandlersAndCarryNewPanels`；黑盒回归通过 |
+| S6 | 改密、管理员重置密码或停用账号时撤销该用户全部 session；改密签发新 session 与新 CSRF；旧 cookie 与其它设备会话立即失效；未授权/未启用账号不能登录 | `internal/httpapi/data.go`、`server.go`、`web/static/app.js` | 机器可检验：`TestPasswordChangeRevokesAllSessionsAndRotatesCookie`、`TestAdminPasswordResetAndDisableRevokesUserSessions`；黑盒通过 |
+| S7 | 响应带安全头与请求 ID：CSP 不允许内联脚本（静态资源无内联 `on*=` 或 `javascript:`）、`X-Frame-Options: DENY`、nosniff、Referrer-Policy、可信代理后 HTTPS 才下发 HSTS；敏感 API `no-store`；JSON 请求体超过 2MB 返回 413；登录限流按 IP/用户名/组合滑动窗口 | `internal/httpapi/middleware.go`、`server.go`、`ratelimit.go`、`web/static/*.js` | 机器可检验：`TestSecurityHeadersCSPHSTSAndJSONBodyLimit`、`TestStaticAssetsAvoidInlineHandlersAndCarryNewPanels`、`ratelimit_test.go`；黑盒通过 |
+| S8 | 扫描与投递分离，投递每 15 秒拉取 outbox；停机后在 `reminder_catch_up_window` 内补发错过的 cron 分钟且同分钟去重；重试带 jitter，永久 PushPlus 错误标记「永久错误：」且不自动重试；过期 session 与超过 `retention_days` 的日志/尝试/已发送记录被清理，未发送记录保留 | `internal/scheduler/scheduler.go`、`internal/push/client.go` | 机器可检验：`reliability_test.go`、`retry_test.go`、`scan_reliability_test.go`；未做挂钟长跑 |
+| S9 | 配置新增字段可解析/校验且 Save 往返不丢零值（`reminder_catch_up_window: 0`、`retention_days: 0` 不被默认值覆盖）；相对 TLS/密钥路径按配置目录解析；派生 `TrustedProxyNets` 不写入 YAML | `internal/config/config.go` | 机器可检验：`hardening_test.go`、`config_test.go` |
+| S10 | 运维接口：`/api/health` 无鉴权返回数据库/迁移/outbox 就绪状态；`/api/system/status` 仅管理员可访问并返回队列、备份年龄、磁盘空间（备份目录不存在时回退数据库目录）、保留天数与补发窗口 | `internal/httpapi/health.go`、`server.go`、`web/static/app.js` | 机器可检验：`TestHealthAndSystemStatusReportOperatorInformation`；黑盒通过 |

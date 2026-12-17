@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -20,14 +21,29 @@ func Open(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
+	if err := os.Chmod(path, 0600); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("protect database permissions: %w", err)
+	}
 	database, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(DELETE)")
 	if err != nil {
 		return nil, err
 	}
 	database.SetMaxOpenConns(1)
+	if err := guardSchemaVersion(database); err != nil {
+		database.Close()
+		return nil, err
+	}
+	if err := snapshotBeforeMigrations(database, path); err != nil {
+		database.Close()
+		return nil, err
+	}
 	if err := migrate(database); err != nil {
 		database.Close()
 		return nil, err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		database.Close()
+		return nil, fmt.Errorf("protect database permissions: %w", err)
 	}
 	if err := backfillPushTokens(database); err != nil {
 		database.Close()
@@ -81,11 +97,13 @@ func migrate(database *sql.DB) error {
 	if err := prepareTemplateNames(database); err != nil {
 		return fmt.Errorf("prepare template names: %w", err)
 	}
-	entries, err := fs.Glob(migrations, "migrations/*.sql")
+	if err := prepareProjectNames(database); err != nil {
+		return fmt.Errorf("prepare project names: %w", err)
+	}
+	entries, err := migrationFiles()
 	if err != nil {
 		return err
 	}
-	sort.Strings(entries)
 	for _, name := range entries {
 		var exists int
 		if err := database.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE name=?`, filepath.Base(name)).Scan(&exists); err != nil {
@@ -267,6 +285,228 @@ func prepareTemplateNames(database *sql.DB) error {
 		}
 		used[strings.ToLower(candidate)] = true
 		if _, err = database.Exec(`UPDATE push_templates SET name=? WHERE id=?`, candidate, row.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrationFiles lists the migration files embedded in this binary in the
+// order they must be applied.
+func migrationFiles() ([]string, error) {
+	entries, err := fs.Glob(migrations, "migrations/*.sql")
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(entries)
+	return entries, nil
+}
+
+// guardSchemaVersion refuses to open a database that was migrated by a newer
+// release. Letting an older binary run against a newer schema can corrupt
+// rows or silently ignore columns it does not know about.
+func guardSchemaVersion(database *sql.DB) error {
+	var tableCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`).Scan(&tableCount); err != nil {
+		return err
+	}
+	if tableCount == 0 {
+		return nil
+	}
+	entries, err := migrationFiles()
+	if err != nil {
+		return err
+	}
+	known := map[string]bool{}
+	maxKnown := ""
+	for _, name := range entries {
+		base := filepath.Base(name)
+		known[base] = true
+		if base > maxKnown {
+			maxKnown = base
+		}
+	}
+	rows, err := database.Query(`SELECT name FROM schema_migrations ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	newer := []string{}
+	for rows.Next() {
+		var name string
+		if err = rows.Scan(&name); err != nil {
+			return err
+		}
+		if !known[name] && name > maxKnown {
+			newer = append(newer, name)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if len(newer) > 0 {
+		return fmt.Errorf("数据库已由更新版本的程序迁移（发现未知迁移 %s，本程序最高支持 %s）；请升级程序后再启动，禁止降级运行", strings.Join(newer, "、"), maxKnown)
+	}
+	return nil
+}
+
+// snapshotBeforeMigrations copies an existing database with pending
+// migrations to a 0600 SQLite file next to it. The copy is taken with VACUUM
+// INTO, so it is consistent even when the source uses a journal. A brand-new
+// database has nothing to protect and is skipped.
+func snapshotBeforeMigrations(database *sql.DB, path string) error {
+	entries, err := migrationFiles()
+	if err != nil {
+		return err
+	}
+	var tableCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).Scan(&tableCount); err != nil {
+		return err
+	}
+	if tableCount == 0 {
+		return nil
+	}
+	applied := map[string]bool{}
+	if exists, err := tableExists(database, "schema_migrations"); err != nil {
+		return err
+	} else if exists {
+		rows, err := database.Query(`SELECT name FROM schema_migrations`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var name string
+			if err = rows.Scan(&name); err != nil {
+				rows.Close()
+				return err
+			}
+			applied[name] = true
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
+	pending := false
+	for _, name := range entries {
+		if !applied[filepath.Base(name)] {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	name := base + ".pre-migrate-" + time.Now().Format("20060102-150405") + ".bak"
+	target := filepath.Join(dir, name)
+	for i := 1; ; i++ {
+		if _, statErr := os.Stat(target); os.IsNotExist(statErr) {
+			break
+		}
+		target = filepath.Join(dir, fmt.Sprintf("%s.pre-migrate-%s-%d.bak", base, time.Now().Format("20060102-150405"), i))
+	}
+	if err := database.QueryRow(`SELECT 1`).Scan(new(int)); err != nil {
+		return err
+	}
+	escaped := strings.ReplaceAll(target, "'", "''")
+	if _, err := database.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
+		return fmt.Errorf("pre-migration snapshot %s: %w", target, err)
+	}
+	if err := os.Chmod(target, 0600); err != nil {
+		return fmt.Errorf("protect pre-migration snapshot: %w", err)
+	}
+	prunePreMigrationSnapshots(dir, base, 5)
+	return nil
+}
+
+func tableExists(database *sql.DB, table string) (bool, error) {
+	var n int
+	err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&n)
+	return n > 0, err
+}
+
+func prunePreMigrationSnapshots(dir, base string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	prefix := base + ".pre-migrate-"
+	names := []string{}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), ".bak") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	for len(names) > keep {
+		_ = os.Remove(filepath.Join(dir, names[0]))
+		names = names[1:]
+	}
+}
+
+// prepareProjectNames renames duplicate project names (ignoring case and
+// surrounding whitespace) before migration 012 adds the unique expression
+// index. Renaming instead of merging keeps every device and amount attached
+// to its original project, so an upgrade never has to guess which duplicate
+// was meant. Once renamed, the duplicate is easy to spot and merge by hand.
+func prepareProjectNames(database *sql.DB) error {
+	var tableCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='projects'`).Scan(&tableCount); err != nil {
+		return err
+	}
+	if tableCount == 0 {
+		return nil
+	}
+	var indexCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_projects_name_nocase'`).Scan(&indexCount); err != nil {
+		return err
+	}
+	if indexCount > 0 {
+		return nil
+	}
+	rows, err := database.Query(`SELECT id,name FROM projects ORDER BY lower(trim(name)),id`)
+	if err != nil {
+		return err
+	}
+	type namedID struct {
+		id   int64
+		name string
+	}
+	var all []namedID
+	for rows.Next() {
+		var row namedID
+		if err = rows.Scan(&row.id, &row.name); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, row)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	used := map[string]bool{}
+	for _, row := range all {
+		used[strings.ToLower(strings.TrimSpace(row.name))] = true
+	}
+	seen := map[string]bool{}
+	for _, row := range all {
+		key := strings.ToLower(strings.TrimSpace(row.name))
+		if !seen[key] {
+			seen[key] = true
+			continue
+		}
+		base := strings.TrimSpace(row.name)
+		candidate := base + " 副本"
+		for i := 2; used[strings.ToLower(candidate)]; i++ {
+			candidate = fmt.Sprintf("%s 副本 %d", base, i)
+		}
+		used[strings.ToLower(candidate)] = true
+		if _, err = database.Exec(`UPDATE projects SET name=? WHERE id=?`, candidate, row.id); err != nil {
 			return err
 		}
 	}

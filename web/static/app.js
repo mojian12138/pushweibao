@@ -133,7 +133,7 @@ async function api(path,opts={}){
 function shell(content){app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="brand">维保提醒</div><nav class="nav">${[['dashboard','看板'],['devices','设备管理'],['strategies','通知策略'],...(state.user.role==='admin'?[['logs','系统日志'],['settings','系统设置']]:[])].map(([id,label])=>`<button data-page="${id}" class="${state.page===id?'active':''}">${label}</button>`).join('')}</nav></aside><section class="content"><header class="topbar"><span>${esc(state.user.username)} · ${state.user.role==='admin'?'管理员':'只读'}</span><button id="logout" class="secondary">退出</button></header><main class="page">${content}</main></section></div>`;app.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{state.page=b.dataset.page;render()});app.querySelector('#logout').onclick=async()=>{try{await api('/logout',{method:'POST'})}catch{}state.user=null;render()}}
 function login(){app.innerHTML=`<section class="login"><h1>维保提醒系统</h1><form id="loginForm" class="form"><label>账号<input name="username" autocomplete="username" required></label><label>密码<input name="password" type="password" autocomplete="current-password" required></label><div id="loginError" class="error" hidden></div><button>登录</button></form></section>`;app.querySelector('#loginForm').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.currentTarget);try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.fromEntries(f))});const x=await r.json();if(!r.ok)throw Error(x.error?.message||'登录失败');state.user=x.data;state.csrf=x.data.csrf_token;render()}catch(err){const n=app.querySelector('#loginError');n.textContent=err.message;n.hidden=false}}}
 function modal(title,fields,initial={},submit){const wrap=document.createElement('div');wrap.className='modal-backdrop';wrap.innerHTML=`<section class="modal"><h2>${title}</h2><form class="form-grid">${fields.map(f=>`<label class="${f.wide?'span-2':''}">${f.label}${f.type==='select'?`<select name="${f.name}">${f.options.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join('')}</select>`:f.type==='textarea'?`<textarea name="${f.name}" rows="3"></textarea>`:`<input name="${f.name}" type="${f.type||'text'}" ${f.required?'required':''} ${f.min!==undefined?`min="${f.min}"`:''}>`}</label>`).join('')}<div class="span-2 error" hidden></div><div class="span-2 actions"><button type="button" class="secondary cancel">取消</button><button>保存</button></div></form></section>`;document.body.append(wrap);const form=wrap.querySelector('form');for(const f of fields){const x=form.elements[f.name];if(!x)continue;if(initial[f.name]!==undefined)x.value=initial[f.name]}wrap.querySelector('.cancel').onclick=()=>wrap.remove();form.onsubmit=async e=>{e.preventDefault();const out={};for(const f of fields){let v=form.elements[f.name]?.value;if(f.number)v=Number(v);out[f.name]=v}try{await submit(out);wrap.remove();render()}catch(err){const box=form.querySelector('.error');box.textContent=err.message;box.hidden=false}}}
-const action=(path,method,data)=>api(path,{method,body:JSON.stringify(data)});async function pageData(path){const el=document.querySelector('.page')||app;el.innerHTML='<div class="loading">正在加载…</div>';try{return (await api(path)).data}catch(e){el.innerHTML=`<div class="error">${esc(e.message)} <button class="secondary" onclick="render()">重试</button></div>`;throw e}}
+const action=(path,method,data)=>api(path,{method,body:JSON.stringify(data)});async function pageData(path){const el=document.querySelector('.page')||app;el.innerHTML='<div class="loading">正在加载…</div>';try{return (await api(path)).data}catch(e){el.innerHTML=`<div class="error">${esc(e.message)} <button class="secondary retry-render">重试</button></div>`;el.querySelector('.retry-render')?.addEventListener('click',()=>render());throw e}}
 // The dashboard: the counts, a filter row, the devices the filter picked and
 // two charts.
 //
@@ -524,12 +524,13 @@ function formatLabel(f){
 // on one line at the top, the settings are a table of pairs and the message
 // is shown below as it will arrive.
 async function settings(){
-  const [us,tk,opt,bi]=await Promise.all([api('/users'),api('/push-tokens'),api('/push-options'),api('/backup/info').catch(()=>({data:null}))]);
+  const [us,tk,opt,bi,st]=await Promise.all([api('/users'),api('/push-tokens'),api('/push-options'),api('/backup/info').catch(()=>({data:null})),api('/system/status').catch(()=>({data:null}))]);
   const tokens=tk.data||[];
   const enabled=tokens.filter(t=>t.enabled).length;
   shell(`<h1>系统设置</h1>
   <section class="panel"><h2>令牌管理</h2><div class="toolbar"><button id="addToken">＋ 新增令牌</button><span class="muted">已配置 ${tokens.length} 个，启用 ${enabled} 个</span></div><div id="tokenRows">${tokenTable(tokens)}</div><p class="muted">推送渠道、消息模板、令牌值都在令牌中维护；策略和账号直接选择令牌即可。</p></section>
   <section class="panel" style="margin-top:14px"><h2>账号管理</h2><div class="toolbar"><button id="addUser">＋ 新增账号</button></div>${table(['账号','角色','状态','绑定令牌','首次改密','创建时间','操作'],us.data.map(u=>[esc(u.username),u.role,u.active?'启用':'停用',esc(u.push_token_name||'未绑定'),u.must_change_password?'是':'否',u.created_at,`<button class="secondary userEdit" data-id="${u.id}">管理</button>`]))}</section>
+  ${runtimePanel(st.data)}
   ${dataPanel(bi.data)}`);
   document.querySelector('#addToken').onclick=()=>tokenModal(opt.data);
   document.querySelectorAll('.tokenEdit').forEach(b=>b.onclick=()=>tokenModal(opt.data,tokens.find(x=>x.id==b.dataset.id)));
@@ -539,6 +540,26 @@ async function settings(){
   document.querySelector('#addUser').onclick=()=>userModal(tokens);
   document.querySelectorAll('.userEdit').forEach(b=>b.onclick=()=>userModal(tokens,us.data.find(x=>x.id==b.dataset.id)));
   wireDataPanel(()=>settings());
+}
+// runtimePanel shows the health information an administrator needs to see
+// whether reminders are actually running: last scan, queue backlog, backup
+// age and free disk space.
+function runtimePanel(st){
+  if(!st)return '';
+  const outbox=st.outbox||{};
+  const backup=st.backup||{};
+  const disk=st.disk||{};
+  const rows=[
+    ['数据库迁移版本',esc(st.schema_version||'未知')],
+    ['最近一次扫描',esc(st.last_scan_at||st.last_scan_date||'尚未扫描')],
+    ['最近一次成功推送',esc(st.last_success_at||'暂无记录')],
+    ['待发送队列',`待发送 ${outbox.pending||0}，到期待发送 ${outbox.due||0}，失败 ${outbox.failed||0}，发送中 ${outbox.sending||0}`],
+    ['最近备份',backup.count?`${esc(backup.name||'')}（${Number(backup.age_hours||0).toFixed(1)} 小时前，共 ${backup.count} 份）`:'暂无覆盖恢复副本'],
+    ['磁盘剩余空间',disk.total_bytes?`${formatBytes(disk.free_bytes)} / ${formatBytes(disk.total_bytes)}`:'未知'],
+    ['数据保留',st.retention_days>0?`日志与已发送记录保留 ${st.retention_days} 天`:'不自动清理'],
+    ['扫描与补发','扫描间隔 '+esc(st.scheduler?.scan_interval||'')+'，停机补发窗口 '+esc(st.catch_up_window_minutes??0)+' 分钟'],
+  ];
+  return `<section class="panel" style="margin-top:14px"><div class="panel-head"><h2>运行状态</h2><span class="muted">数据库、调度队列与本机磁盘</span></div>${table(['项目','状态'],rows.map(r=>[r[0],r[1]]))}</section>`;
 }
 function tokenTable(tokens){return table(['名称','类型','令牌值','群组编码','渠道','模板','状态','到期时间','备注','操作'],tokens.map(t=>[esc(t.name),t.kind==='user'?'用户令牌':t.kind==='message'?'消息令牌':'群组令牌',esc(t.token_masked||''),esc(t.topic_code||''),esc(t.channel),esc(t.template),`<span class="badge ${t.enabled?'':'warn'}">${t.enabled?'启用':'停用'}</span>`,esc(t.expires_at||''),esc(t.note||''),`<span class="row-actions"><button class="secondary tokenTest" data-id="${t.id}">测试</button><button class="secondary tokenEdit" data-id="${t.id}">编辑</button><button class="secondary tokenToggle" data-id="${t.id}" data-enabled="${t.enabled?'1':'0'}">${t.enabled?'停用':'启用'}</button><button class="danger tokenDel" data-id="${t.id}">删除</button></span>`]))}
 async function tokenModal(opt,t={}){const kinds=[['user','用户令牌'],['message','消息令牌'],['group','群组令牌']];modal(t.id?'编辑令牌':'新增令牌',[{name:'name',label:'令牌名称',required:true},{name:'kind',label:'令牌类型',type:'select',options:kinds},{name:'token',label:t.id?'令牌值（留空保持不变）':'令牌值',type:'password',required:!t.id},{name:'topic_code',label:'群组编码（群组令牌必填）'},{name:'channel',label:'发送渠道',type:'select',options:opt.channels.map(c=>[c.value,c.label+(c.free?'':'（收费）')])},{name:'template',label:'消息模板',type:'select',options:opt.templates.map(x=>[x,x])},{name:'option',label:'渠道配置参数 option'},{name:'callback_url',label:'回调地址 callbackUrl'},{name:'expires_at',label:'到期时间',type:'date'},{name:'note',label:'备注'},{name:'enabled',label:'状态',type:'select',options:[[true,'启用'],[false,'停用']]}],{...t,enabled:String(t.enabled??true),channel:t.channel||'wechat',template:t.template||'markdown',kind:t.kind||'user'},v=>{v.enabled=String(v.enabled)==='true';return action('/push-tokens'+(t.id?'/'+t.id:''),t.id?'PUT':'POST',v)})}
@@ -576,5 +597,5 @@ async function download(path,name){
     setTimeout(()=>URL.revokeObjectURL(url),1000);
   }catch(e){toast(e.message,'error')}
 }
-async function render(){if(!state.user){login();return}if(state.user.must_change_password){shell(`<h1>首次登录请修改密码</h1><form id="pw" class="form" style="max-width:420px"><label>当前密码<input name="current_password" type="password" required></label><label>新密码（至少12位）<input name="new_password" type="password" minlength="12" required></label><button>更新密码</button></form>`);document.querySelector('#pw').onsubmit=async e=>{e.preventDefault();try{await action('/password','POST',Object.fromEntries(new FormData(e.currentTarget)));state.user.must_change_password=false;toast('密码已更新','success');render()}catch(e){toast(e.message,'error')}};return}try{switch(state.page){case'devices':return await devices();case'strategies':return await strategies();case'logs':return await logs();case'settings':return await settings();default:return await dashboard()}}catch{}}
+async function render(){if(!state.user){login();return}if(state.user.must_change_password){shell(`<h1>首次登录请修改密码</h1><form id="pw" class="form" style="max-width:420px"><label>当前密码<input name="current_password" type="password" required></label><label>新密码（至少12位）<input name="new_password" type="password" minlength="12" required></label><button>更新密码</button></form>`);document.querySelector('#pw').onsubmit=async e=>{e.preventDefault();try{const r=await action('/password','POST',Object.fromEntries(new FormData(e.currentTarget)));state.user.must_change_password=false;if(r.data&&r.data.csrf_token)state.csrf=r.data.csrf_token;toast('密码已更新','success');render()}catch(e){toast(e.message,'error')}};return}try{switch(state.page){case'devices':return await devices();case'strategies':return await strategies();case'logs':return await logs();case'settings':return await settings();default:return await dashboard()}}catch{}}
 (async()=>{try{const r=await fetch('/api/me');if(r.ok){const x=await r.json();state.user=x.data;state.csrf=x.data.csrf_token}}catch{}render()})();

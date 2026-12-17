@@ -318,3 +318,47 @@ go test <pkg> -run '^$' -fuzz '^<FuzzName>$' -fuzztime 3s
 - 生产库只读查询前后 SHA-256 一致（`898dc66b...`），数据为 1 用户、8 设备、3 项目、3 条维保金额、3 策略、3 模板、1 令牌、1 出站记录、43 条日志，已应用迁移 010。
 - 复制生产库到 `/tmp/opencode/prodcheck` 并清空令牌/禁用令牌后启动实例：迁移 011 成功，记录 11 条迁移，唯一索引 `idx_push_templates_name_nocase` 存在；迁移前后上述各表行数完全一致（1/8/3/3/3/3/1/1/43），模板 id 与名称不变。
 - 验证强度：黑盒、并发、迁移、备份与导入导出为机器可检验的隔离实例/集成测试；`-race`、fuzz 与覆盖率是有限搜索和抽样指标；前端为静态契约检查 + 语法解析，未执行真实浏览器 DOM/事件交互；本轮未触发真实 PushPlus 推送，也不构成形式化证明。
+
+---
+
+## 10. 安全、可靠性与工程化全面加固（P0/P1/P2）
+
+验证日期：2026-12-17。基线提交：`9c5306e`。本轮新增迁移 012，仍保持纯 Go、内嵌静态资源、SQLite 迁移架构，不引入 Node/CGO 运行时依赖。
+
+### 改动摘要
+
+1. **凭据与数据库安全**：推送令牌使用 AES-256-GCM 加密存储（`internal/secrets`，密钥来自 `MAINTENANCE_SECRET_KEY` 或 0600 `maintenance.key`），旧明文令牌启动时事务迁移；`data.go` 创建/更新用户令牌同样加密。数据库 `Open` 收紧权限为 0600，拒绝高于程序支持版本的 schema，迁移前用 `VACUUM INTO` 生成 0600 快照并保留最近 5 份。新增单实例 `flock` 锁（`internal/instance`），第二实例立即退出并给出明确错误。
+2. **迁移 012**：`012_unique_project_names.sql` 建立 `lower(trim(name))` 唯一索引；旧库重复项目名在迁移前重命名为「副本」/「副本 N」保留设备归属，不自动合并。
+3. **HTTP 安全与运维接口**：安全响应头（CSP、X-Frame-Options、nosniff、Referrer-Policy、按 HTTPS 下发 HSTS）、请求 ID、panic 恢复、访问日志、>/2MB JSON 限制（413 `PAYLOAD_TOO_LARGE`）、可信代理驱动的真实 IP/HTTPS 判断、按 IP+用户名滑动窗口登录限流；新增 `/api/health` 就绪检查和管理员 `/api/system/status`（迁移版本、扫描/成功时间、outbox 队列、备份数量与年龄、磁盘空间），设置页增加「运行状态」面板。
+4. **会话与权限**：修改密码、管理员重置密码或停用账号时撤销该用户全部 session；改密后事务签发新 session 与新 CSRF，前端同步 `state.csrf`；未知用户更新返回 404，账号名裁剪/空白/长度与唯一冲突返回 400。
+5. **备份增强**：导出/恢复加入整文件 SHA-256 校验（旧无校验和备份兼容）；可选密码导出 Argon2id + AES-256-GCM 加密 `.mrbak`；`/api/backup/export`、`/api/backup/inspect` 支持加密备份预览与错误密码/篡改拒绝；安全备份采用 0600 权限与唯一随机后缀并清理旧份；前端支持 `.json`/`.mrbak`、密码弹窗、拖放导入与移动端按钮布局。
+6. **调度可靠性**：扫描与投递拆分双 goroutine，投递每 15 秒拉取 outbox；`scanWithCatchUp` 在 `reminder_catch_up_window` 内补发错过的 cron 分钟；重试退避 ±20% jitter；`push.HTTPError`/`push.APIError` 区分永久错误并标记「永久错误：」，永久失败不自动重试；`Cleanup` 清理过期 session 及按 `retention_days` 清理 attempts/logs/已发送 outbox。
+7. **CLI、工程与文档**：`main` 增加 `-version`、`-check-config`、JSON slog、TLS `ServeTLS`、HTTP 超时与 `MaxHeaderBytes`、实例锁、凭据密钥配置和调度器优雅停止；CI 工作流（gofmt、vet、普通测试、`-race`、静态构建与配置检查、govulncheck 提示项）、标签发布工作流与 `make release` 生成四平台二进制和 `SHA256SUMS`；新增 `config.example.yaml`、`docs/RESTORE_DRILL.md`；`.gitignore` 排除 `config.yaml`、`backups/`、主密钥和证书，取消 `config.yaml` 的 Git 跟踪。
+8. **测试补充**：新增备份校验/加密/安全副本测试、调度补发/永久与临时错误/jitter/Cleanup 测试、会话撤销/安全头/CSP/JSON 限制/静态资源无内联事件测试、健康与系统状态测试、配置安全字段解析/校验与 Save 往返测试、令牌加解密与旧明文迁移测试、数据库启动安全与单实例锁测试、迁移 012 与限流测试。
+
+### 自动化验证结果
+
+```sh
+gofmt -l .
+go build ./...
+go vet ./...
+go test ./... -count=1
+CGO_ENABLED=1 go test -race ./... -count=1
+make release VERSION=vtest && (cd dist && sha256sum -c SHA256SUMS)
+./dist/maintenance-reminder-linux-amd64 -config config.example.yaml -check-config
+```
+
+- `gofmt -l .` 无输出；`go build ./...`、`go vet ./...` 通过；全部普通测试通过；`-race` 全包通过；`make release` 生成的 4 个平台二进制校验和全部 OK，`-version` 输出 `vtest`，`-check-config` 通过。
+- 前端 8 个静态 JS 文件用临时 Goja `parser.ParseFile` 做语法解析全部 OK（未写入项目依赖）；`TestStaticAssetsAvoidInlineHandlersAndCarryNewPanels` 守护全部静态资源无内联 `on*=`/`javascript:` 且包含运行状态与加密备份标记。
+
+### 隔离黑盒与生产副本迁移验证
+
+- 以新二进制复制生产库到 `/tmp/opencode/verify2`，清空令牌值并禁用令牌、清空 `push.*` 配置、使用独立端口 21080 和 `reminder_catch_up_window: 0s` 启动；未触碰生产库，也未触发真实 PushPlus 推送。
+- 迁移前 `schema_migrations` 最高为 011，启动后应用 `012_unique_project_names.sql`；迁移前后各表行数一致（用户 1、项目 3、设备 8、策略 3、模板 3、令牌 1、出站记录 1、日志 51），`idx_projects_name_nocase` 存在且无规范化重名。数据库、配置、锁文件与生成的 `maintenance.key` 权限均为 0600。
+- 在该隔离实例上运行原有黑盒脚本：**188 项全部 PASS，0 FAIL**（涵盖安全头、认证/CSRF/角色、设置校验、策略/模板、设备与导入导出、备份导出/merge/replace/安全副本路径校验、15×12 模板并发等）。
+- 另建 `/tmp/opencode/verify3` 副本（停用全部策略与令牌、保留生产明文令牌值但清空 `push.*`）：启动后令牌列变为 `enc:v1:`（长度 87，不再包含明文）；同一配置启动第二实例退出码 1 并报告「另一个程序实例正在运行」；重启后使用同一密钥登录与令牌列表正常，掩码显示 `be34********cd77`，无待发送 outbox。
+- 验证强度：上述为隔离副本/集成与黑盒测试，仍非形式化证明；未做真实浏览器 DOM/事件交互，也未触发真实推送。
+
+### 依赖漏洞扫描结果与已知事项
+
+`govulncheck v1.1.4 ./...` 当前报告 58 条影响路径：44 条来自 Go 1.24.6 标准库（修复版本为 Go 1.26.x），以及 `github.com/xuri/excelize/v2@v2.9.1`（14 条）和 `golang.org/x/net@v0.42.0`（9 条，部分与标准库条目重叠）。这些依赖的已修复版本（excelize v2.11.1、x/net v0.60+/v0.64）均要求 Go 1.26，而当前运行环境仅提供 Go 1.24.6，因此本轮保持 `go 1.24.0` 兼容构建，将 CI 的 govulncheck 配置为提示项并在 `.github/workflows/ci.yml` 注明升级路线；后续将 Go 工具链升级到 1.26 后应同步升级依赖并移除 `continue-on-error`。

@@ -116,7 +116,11 @@ func (s *Server) importProjects(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, e = tx.Exec(`INSERT INTO projects(name,customer,contact,customer_phone,owner,contract_no,partner_type,partner_company,partner_contact,partner_phone,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			strings.TrimSpace(v["项目名"]), v["客户"], v["联系人"], v["客户联系方式"], v["项目负责人"], v["合同号"], v["代理/集成商类型"], v["代理/集成商公司"], v["代理/集成商联系人"], v["代理/集成商联系方式"], v["备注"]); e != nil {
-			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: e.Error()})
+			msg := e.Error()
+			if isUniqueProjectNameError(e) {
+				msg = "项目名称已存在"
+			}
+			result.Errors = append(result.Errors, importexport.RowError{Number: row.Number, Message: msg})
 			continue
 		}
 		result.Imported++
@@ -295,7 +299,8 @@ func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, in
 	if name == "" {
 		return 0, nil, nil
 	}
-	if id, ok := c.ids[name]; ok {
+	cacheKey := strings.ToLower(name)
+	if id, ok := c.ids[cacheKey]; ok {
 		if info == nil {
 			return id, nil, nil
 		}
@@ -306,7 +311,7 @@ func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, in
 		return id, conflicts, nil
 	}
 	var id int64
-	e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE name=? ORDER BY id LIMIT 1`, name).Scan(&id)
+	e := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE lower(trim(name))=lower(?) ORDER BY id LIMIT 1`, name).Scan(&id)
 	if e == sql.ErrNoRows {
 		id, e = insertProject(ctx, tx, name, info)
 		if e != nil {
@@ -316,7 +321,7 @@ func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, in
 		if err != nil {
 			return 0, nil, err
 		}
-		c.ids[name] = id
+		c.ids[cacheKey] = id
 		c.infos[id] = loaded
 		return id, nil, nil
 	}
@@ -327,7 +332,7 @@ func (c *importProjectCache) id(ctx context.Context, tx *sql.Tx, name string, in
 	if e != nil {
 		return 0, nil, e
 	}
-	c.ids[name] = id
+	c.ids[cacheKey] = id
 	c.infos[id] = loaded
 	if info == nil {
 		return id, nil, nil

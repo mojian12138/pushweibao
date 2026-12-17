@@ -140,8 +140,10 @@ systemctl start maintenance-reminder
 
 ### 备份
 
-- 网页「系统设置 → 数据备份与恢复 → 下载备份文件」，存到另一台电脑或网盘；
-- 覆盖恢复前，系统会自动把当前数据另存在 `maintenance.db` 旁边的 `backups/` 目录，保留最近 10 份。
+- 网页「系统设置 → 数据备份与恢复」可下载明文 `.json` 备份或设置密码导出加密 `.mrbak` 备份，存到另一台电脑或网盘；备份内含 SHA-256 校验和，恢复前会自动校验；
+- 恢复 `.mrbak` 时需要输入导出时的密码；请把密码与备份文件分开保存；
+- 覆盖恢复前，系统会自动把当前数据另存在数据库旁边的 `backups/` 目录（仅本机管理员可读，权限 0600），保留最近 10 份；
+- 定期按 [`docs/RESTORE_DRILL.md`](docs/RESTORE_DRILL.md) 在隔离目录做一次恢复演练。
 
 ### 文件说明
 
@@ -149,8 +151,9 @@ systemctl start maintenance-reminder
 | :--- | :--- |
 | `/opt/maintenance-reminder/maintenance-reminder` | 程序 |
 | `/opt/maintenance-reminder/config.yaml` | 配置（端口、时区、数据库位置） |
-| `/opt/maintenance-reminder/maintenance.db` | 数据库，**所有数据都在这里** |
-| `/opt/maintenance-reminder/backups/` | 恢复前的自动副本 |
+| `/opt/maintenance-reminder/maintenance.db` | 数据库，**业务数据都在这里**（权限 0600） |
+| `/opt/maintenance-reminder/maintenance.key` | 凭据主密钥（权限 0600），用于加解密令牌；**需与数据库分开备份** |
+| `/opt/maintenance-reminder/backups/` | 恢复前的自动副本（目录 0700，文件 0600） |
 
 这个目录就是全部数据，整个目录拷走等于完整备份。
 
@@ -163,10 +166,28 @@ http:
   listen: "0.0.0.0:23456"    # 监听地址与端口；只允许本机访问写 127.0.0.1:23456
   session_hours: 12          # 登录保持时长
   secure_cookie: false       # 用 HTTPS 反代时改成 true
+  trusted_proxies:           # 可信反向代理，用于真实客户端 IP 与 HTTPS 判断
+    - 127.0.0.1/8
+    - ::1/128
+  # tls_cert: certs/server.crt   # 可选：由本进程直接提供 HTTPS，需与 tls_key 成对配置
+  # tls_key: certs/server.key
 database: maintenance.db     # 相对路径以 config.yaml 所在目录为准
 timezone: Asia/Shanghai      # 定时推送按这个时区计算
-reminder_scan_interval: 1m    # 扫描间隔；定时推送需要一分钟级别的精度
-pushplus_token: ""           # 也可以不写，在网页里配置令牌
+reminder_scan_interval: 1h   # 扫描间隔；定时推送需要一分钟级别的精度时设为 1m
+reminder_catch_up_window: 1h # 停机后补发错过触发的窗口，0 关闭，最大 24h
+retention_days: 180          # 日志、投递尝试与已发送记录保留天数，0 不自动清理
+# secret_key_file: maintenance.key  # 主密钥位置，默认配置文件同目录 maintenance.key
+# MAINTENANCE_SECRET_KEY 环境变量（base64 32 字节）优先于密钥文件
+pushplus_token: ""           # 旧版兼容字段，推荐在网页里维护令牌
+```
+
+完整注释模板见仓库根目录 `config.example.yaml`（复制为 `config.yaml` 并 `chmod 600`）。
+
+诊断命令：
+
+```sh
+./maintenance-reminder -version
+./maintenance-reminder -config config.yaml -check-config
 ```
 
 ## 六、用宝塔面板常驻运行

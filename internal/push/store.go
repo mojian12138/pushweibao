@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"maintenance-reminder/internal/secrets"
 )
 
 // Token kinds accepted by PushPlus.
@@ -52,6 +54,9 @@ func (s *Store) List() ([]Token, error) {
 		if err = rows.Scan(&t.ID, &t.Name, &t.Kind, &t.Token, &t.TopicCode, &t.Channel, &t.Template, &t.Option, &t.CallbackURL, &t.Enabled, &t.Note, &t.ExpiresAt, &t.CreatedAt); err != nil {
 			return nil, err
 		}
+		if t.Token, err = secrets.Decrypt(t.Token); err != nil {
+			return nil, fmt.Errorf("token %d: %w", t.ID, err)
+		}
 		t.Masked = MaskToken(t.Token)
 		out = append(out, t)
 	}
@@ -64,6 +69,9 @@ func (s *Store) Get(id int64) (Token, error) {
 	err := s.DB.QueryRow(`SELECT id,name,kind,token_value,topic_code,channel,template,option,callback_url,enabled,note,expires_at,created_at FROM push_tokens WHERE id=?`, id).Scan(&t.ID, &t.Name, &t.Kind, &t.Token, &t.TopicCode, &t.Channel, &t.Template, &t.Option, &t.CallbackURL, &t.Enabled, &t.Note, &t.ExpiresAt, &t.CreatedAt)
 	if err != nil {
 		return t, err
+	}
+	if t.Token, err = secrets.Decrypt(t.Token); err != nil {
+		return t, fmt.Errorf("token %d: %w", t.ID, err)
 	}
 	t.Masked = MaskToken(t.Token)
 	return t, nil
@@ -121,7 +129,11 @@ func (in *Input) Normalize() error {
 
 // Create inserts a token and returns its id.
 func (s *Store) Create(in Input) (int64, error) {
-	res, err := s.DB.Exec(`INSERT INTO push_tokens(name,kind,token_value,topic_code,channel,template,option,callback_url,enabled,note,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, in.Name, in.Kind, in.Token, in.TopicCode, in.Channel, in.Template, in.Option, in.CallbackURL, boolInt(in.Enabled), in.Note, in.ExpiresAt)
+	stored, err := secrets.Encrypt(in.Token)
+	if err != nil {
+		return 0, err
+	}
+	res, err := s.DB.Exec(`INSERT INTO push_tokens(name,kind,token_value,topic_code,channel,template,option,callback_url,enabled,note,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, in.Name, in.Kind, stored, in.TopicCode, in.Channel, in.Template, in.Option, in.CallbackURL, boolInt(in.Enabled), in.Note, in.ExpiresAt)
 	if err != nil {
 		return 0, err
 	}
@@ -137,6 +149,12 @@ func (s *Store) Update(id int64, in Input) error {
 			return err
 		}
 		value = current
+	} else {
+		encrypted, err := secrets.Encrypt(value)
+		if err != nil {
+			return err
+		}
+		value = encrypted
 	}
 	res, err := s.DB.Exec(`UPDATE push_tokens SET name=?,kind=?,token_value=?,topic_code=?,channel=?,template=?,option=?,callback_url=?,enabled=?,note=?,expires_at=? WHERE id=?`, in.Name, in.Kind, value, in.TopicCode, in.Channel, in.Template, in.Option, in.CallbackURL, boolInt(in.Enabled), in.Note, in.ExpiresAt, id)
 	if err != nil {
@@ -203,6 +221,9 @@ func (s *Store) ForUser(username string) (Token, error) {
 	if err != nil {
 		return t, err
 	}
+	if t.Token, err = secrets.Decrypt(t.Token); err != nil {
+		return t, fmt.Errorf("token %d: %w", t.ID, err)
+	}
 	t.Masked = MaskToken(t.Token)
 	return t, nil
 }
@@ -214,6 +235,9 @@ func (s *Store) Default() (Token, error) {
 	if err != nil {
 		return t, err
 	}
+	if t.Token, err = secrets.Decrypt(t.Token); err != nil {
+		return t, fmt.Errorf("token %d: %w", t.ID, err)
+	}
 	t.Masked = MaskToken(t.Token)
 	return t, nil
 }
@@ -223,4 +247,59 @@ func boolInt(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+// EncryptLegacyTokens encrypts stored token values in place and removes the
+// plaintext copies kept by very old releases. It runs in one transaction so
+// a crash can never leave both an encrypted token and a legacy plaintext
+// value behind, which a later start would mistake for a second token.
+func EncryptLegacyTokens(db *sql.DB) error {
+	if db == nil || !secrets.Enabled() {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id,token_value FROM push_tokens WHERE token_value<>''`)
+	if err != nil {
+		return err
+	}
+	type tokenRow struct {
+		id    int64
+		value string
+	}
+	pending := []tokenRow{}
+	for rows.Next() {
+		var row tokenRow
+		if err = rows.Scan(&row.id, &row.value); err != nil {
+			rows.Close()
+			return err
+		}
+		if !secrets.IsEncrypted(row.value) {
+			pending = append(pending, row)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, row := range pending {
+		encrypted, encErr := secrets.Encrypt(row.value)
+		if encErr != nil {
+			return encErr
+		}
+		if _, err = tx.Exec(`UPDATE push_tokens SET token_value=? WHERE id=?`, encrypted, row.id); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE settings SET value='' WHERE key='pushplus_token' AND value<>''`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE users SET pushplus_token='' WHERE pushplus_token<>''`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

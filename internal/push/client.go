@@ -80,6 +80,16 @@ type Client struct {
 	Endpoint string
 }
 
+// HTTPError is a non-2xx response from the PushPlus endpoint. It is typed so
+// the scheduler can tell a permanent client error from a transient outage.
+type HTTPError struct {
+	StatusCode int
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("PushPlus HTTP 状态 %d", e.StatusCode)
+}
+
 // DefaultTimeout is the request timeout used when none is configured.
 const DefaultTimeout = 15 * time.Second
 
@@ -126,7 +136,7 @@ func (c *Client) Send(ctx context.Context, msg Message) (Result, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return Result{}, fmt.Errorf("PushPlus HTTP 状态 %d", resp.StatusCode)
+		return Result{}, &HTTPError{StatusCode: resp.StatusCode}
 	}
 	var result struct {
 		Code    any    `json:"code"`

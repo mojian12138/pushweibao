@@ -180,7 +180,16 @@ details.more-options label{display:block;margin-top:8px}
 .restore-mode label.radio:has(input:checked){border-color:#187d78;background:#f2faf8}
 .safety-list{margin-top:16px;padding-top:14px;border-top:1px solid #e8edef}
 .safety-list h3{font-size:14px;margin:0 0 4px}
+.restore-drop{border:1px dashed #b9cbcf;border-radius:7px;padding:10px 12px 6px;background:#fff;transition:border-color .12s,background .12s}
+.restore-drop.dragging{border-color:#187d78;background:#f2faf8}
+.restore-drop .toolbar{margin:0 0 4px}
+.restore-drop.dragging .toolbar button{box-shadow:0 0 0 3px #187d7833}
 @media(max-width:900px){.backup-grid{grid-template-columns:1fr}.backup-counts{grid-template-columns:1fr}}
+@media(max-width:700px){
+  .backup-card .toolbar{align-items:stretch}
+  .backup-card .toolbar input,.backup-card .toolbar button{width:100%;min-height:44px}
+  #exportPassword{min-width:0}
+}
 
 /* The device page: the stats and the filters above the table, and the
    maintenance amount rows of the edit dialog. */

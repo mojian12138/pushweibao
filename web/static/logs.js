@@ -21,7 +21,8 @@ async function logs(){
     const r=await api('/logs?'+p.toString());
     if(r.data)data=r.data;
   }catch(e){
-    el.innerHTML=`<div class="error">${esc(e.message)} <button class="secondary" onclick="render()">重试</button></div>`;
+    el.innerHTML=`<div class="error">${esc(e.message)} <button class="secondary retry-render">重试</button></div>`;
+    el.querySelector('.retry-render')?.addEventListener('click',()=>render());
     return;
   }
   const page=Math.floor(logState.offset/logState.limit)+1;

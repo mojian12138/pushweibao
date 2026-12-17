@@ -9,6 +9,16 @@
 *.db-journal
 *.db-wal
 *.db-shm
+*.db.lock
+/backups/
+*.bak
+
+# 本地配置、主密钥与 TLS 证书（不入库）
+/config.yaml
+maintenance.key
+*.key
+*.pem
+*.crt
 
 # 系统与编辑器
 .DS_Store

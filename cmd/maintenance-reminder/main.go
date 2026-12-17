@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -22,21 +24,51 @@ import (
 	"maintenance-reminder/internal/config"
 	"maintenance-reminder/internal/db"
 	"maintenance-reminder/internal/httpapi"
+	"maintenance-reminder/internal/instance"
 	"maintenance-reminder/internal/push"
 	"maintenance-reminder/internal/scheduler"
+	"maintenance-reminder/internal/secrets"
 	"maintenance-reminder/internal/systemlog"
 )
 
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML configuration")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	checkConfig := flag.Bool("check-config", false, "validate configuration and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("maintenance-reminder", version)
+		return
+	}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+	if *checkConfig {
+		if err := checkConfigFiles(cfg); err != nil {
+			log.Fatalf("config check failed: %v", err)
+		}
+		fmt.Printf("配置检查通过：监听=%s 数据库=%s 时区=%s 安全Cookie=%t TLS=%t 保留天数=%d 补发窗口=%s\n",
+			cfg.HTTP.Listen, cfg.Database, cfg.Timezone, cfg.HTTP.SecureCookie,
+			strings.TrimSpace(cfg.HTTP.TLSCert) != "", cfg.RetentionDays, time.Duration(cfg.ReminderCatchUpWindow))
+		return
+	}
+	lock, err := instance.Acquire(cfg.Database + ".lock")
+	if err != nil {
+		log.Fatalf("acquire instance lock: %v", err)
+	}
+	defer lock.Close()
 	database, err := db.Open(cfg.Database)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
+	}
+	if err := configureSecrets(cfg, *configPath, database); err != nil {
+		database.Close()
+		log.Fatalf("configure credentials: %v", err)
 	}
 	var count int
 	if err = database.QueryRow(`SELECT COUNT(*) FROM users WHERE role='admin' AND active=1`).Scan(&count); err != nil {
@@ -139,23 +171,90 @@ func firstRunWith(configPath string, cfg *config.Config, database *sql.DB, reade
 	return listener, nil
 }
 
+// configureSecrets loads (or creates) the master key and encrypts tokens
+// written by older releases. Losing this key makes stored tokens unreadable,
+// so it must live outside the database and backups, with mode 0600.
+func configureSecrets(cfg config.Config, configPath string, database *sql.DB) error {
+	keyFile := strings.TrimSpace(cfg.SecretKeyFile)
+	if keyFile == "" {
+		keyFile = filepath.Join(filepath.Dir(configPath), "maintenance.key")
+	}
+	key, err := secrets.LoadKey(keyFile, os.Getenv("MAINTENANCE_SECRET_KEY"))
+	if err != nil {
+		return err
+	}
+	if err := secrets.Configure(key); err != nil {
+		return err
+	}
+	return push.EncryptLegacyTokens(database)
+}
+
+func checkConfigFiles(cfg config.Config) error {
+	for label, path := range map[string]string{"http.tls_cert": cfg.HTTP.TLSCert, "http.tls_key": cfg.HTTP.TLSKey} {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%s 指向的是目录：%s", label, path)
+		}
+	}
+	return nil
+}
+
 func serve(cfg config.Config, database *sql.DB, listener net.Listener) {
 	defer database.Close()
 	defer listener.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	jobs := &scheduler.Scheduler{DB: database, Config: cfg, Push: push.NewClient(), Log: &systemlog.Logger{DB: database}}
-	go jobs.Run(ctx)
-	server := &http.Server{Handler: httpapi.New(database, cfg.Database, cfg).Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	jobsDone := make(chan struct{})
+	go func() {
+		defer close(jobsDone)
+		jobs.Run(ctx)
+	}()
+	server := &http.Server{
+		Handler:           httpapi.New(database, cfg.Database, cfg).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       3 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdown)
 	}()
-	log.Printf("maintenance reminder listening on %s", listener.Addr())
-	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	useTLS := strings.TrimSpace(cfg.HTTP.TLSCert) != "" && strings.TrimSpace(cfg.HTTP.TLSKey) != ""
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	} else if host, _, err := net.SplitHostPort(cfg.HTTP.Listen); err == nil && host != "" && host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		log.Printf("warning: listening on %s without TLS; put a reverse proxy in front or configure http.tls_cert/http.tls_key and secure_cookie", cfg.HTTP.Listen)
+	}
+	if !cfg.HTTP.SecureCookie && useTLS {
+		log.Printf("warning: TLS is enabled but http.secure_cookie is false; set it to true so the session cookie is only sent over HTTPS")
+	}
+	log.Printf("maintenance reminder listening on %s://%s", scheme, listener.Addr())
+	var serveErr error
+	if useTLS {
+		serveErr = server.ServeTLS(listener, cfg.HTTP.TLSCert, cfg.HTTP.TLSKey)
+	} else {
+		serveErr = server.Serve(listener)
+	}
+	stop()
+	select {
+	case <-jobsDone:
+	case <-time.After(5 * time.Second):
+		log.Printf("warning: scheduler did not stop within 5s")
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		log.Fatal(serveErr)
 	}
 }
 
