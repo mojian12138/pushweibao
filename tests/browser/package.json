@@ -1,0 +1,12 @@
+{
+  "name": "pushweibao-browser-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Playwright browser regression tests. Node is only needed in CI, never in production.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.49.1"
+  }
+}

@@ -144,7 +144,7 @@
 3. **cron 时区与夏令时**：`Next`/`Matches` 按传入时间的 Location 计算；对不存在/重复的本地时间依赖 Go `time.Date` 的规范化行为，未对全部 IANA 时区的 DST 跳变做穷举测试。
 4. **数据库约束是最终防线**：部分唯一性（项目内/单采 SN）、外键级联/置空、金额非负等依赖 SQLite schema；普通测试覆盖典型路径，未穷举所有并发事务交错。
 5. **性能基准是单机微基准**：`go test -bench` 受机器负载影响；文档中的数字只代表本机同一环境下的相对变化，不是服务等级承诺。
-6. **前端检查以静态标记检查为主**：`static_test.go` 确认内嵌 JS 包含关键代码片段并禁止原生阻塞对话框与旧全局推送表单，临时 Goja 解析器仅做语法解析（未写入项目依赖）；本机无 Node/浏览器运行时，未执行真实 DOM/事件交互、焦点锁定、差异渲染或移动端布局的自动化验证。
+6. **前端检查分为静态契约与 CI 浏览器回归**：`static_test.go` 确认拆分后的内嵌 JS 聚合包含关键代码片段并禁止原生阻塞对话框与旧全局推送表单，临时 Goja 解析器做语法解析；`tests/browser` 的 Playwright 用例在 CI 中启动隔离实例执行登录、看板、跟进、分页、移动端卡片与设置页检查。本机无 Node/浏览器运行时，本地未执行真实 DOM 交互。
 7. **并发与迁移验证是有限实例测试**：模板唯一性在 SQLite 单连接 + 唯一索引下由数据库最终裁决，并发回归覆盖 16 路创建与 4 路复制及 15×12 黑盒压测，但未穷举所有分布式/多进程交错；迁移 011 的旧库重名清理有专门测试与生产副本验证，均不构成形式化证明。
 
 ## 12. 安全、凭据与可靠性（本轮加固）
@@ -161,3 +161,14 @@
 | S8 | 扫描与投递分离，投递每 15 秒拉取 outbox；停机后在 `reminder_catch_up_window` 内补发错过的 cron 分钟且同分钟去重；重试带 jitter，永久 PushPlus 错误标记「永久错误：」且不自动重试；过期 session 与超过 `retention_days` 的日志/尝试/已发送记录被清理，未发送记录保留 | `internal/scheduler/scheduler.go`、`internal/push/client.go` | 机器可检验：`reliability_test.go`、`retry_test.go`、`scan_reliability_test.go`；未做挂钟长跑 |
 | S9 | 配置新增字段可解析/校验且 Save 往返不丢零值（`reminder_catch_up_window: 0`、`retention_days: 0` 不被默认值覆盖）；相对 TLS/密钥路径按配置目录解析；派生 `TrustedProxyNets` 不写入 YAML | `internal/config/config.go` | 机器可检验：`hardening_test.go`、`config_test.go` |
 | S10 | 运维接口：`/api/health` 无鉴权返回数据库/迁移/outbox 就绪状态；`/api/system/status` 仅管理员可访问并返回队列、备份年龄、磁盘空间（备份目录不存在时回退数据库目录）、保留天数与补发窗口 | `internal/httpapi/health.go`、`server.go`、`web/static/app.js` | 机器可检验：`TestHealthAndSystemStatusReportOperatorInformation`；黑盒通过 |
+
+## 13. 老板化看板、续保跟进与发布门禁（本轮改进）
+
+| 编号 | 不变量 | 落点 | 验证 |
+| --- | --- | --- | --- |
+| O1 | 看板默认打开待处理事项：状态灯（提醒服务/推送/备份）带修复入口，四类互斥统计（已过期、30 天内、31–90 天、90 天后）按业务时区计算并给出规则说明；旧统计字段保持兼容；关注清单按紧迫度排序并含催办话术；月度图表补齐连续 12 个月且可下钻 | `internal/httpapi/stats.go`、`health.go`、`web/static/dashboard.js`、`app.css` | 机器可检验：`TestDashboardAttentionPagingAndFollowup`、`data_filter_test.go`；CI Playwright `owner-flows.spec.js` |
+| O2 | `/api/devices` 默认仍返回数组；带 `paged=1`/分页参数时返回 `{items,total,limit,offset,page,page_size,has_more,summary}`，支持排序与新旧 bucket；页面分页/排序/移动端卡片化 | `internal/httpapi/data.go`、`web/static/devices.js`、`app.css` | 机器可检验：`TestDashboardAttentionPagingAndFollowup`、既有设备过滤测试；CI Playwright 设备页用例 |
+| O3 | 续保跟进按设备保存（迁移 013），仅管理员可写，校验状态/金额/日期并写 `followup_updated` 审计；只读账号手机号/邮箱/备注/跟进金额与备注在项目、设备详情/列表、看板关注与月度清单中脱敏 | `internal/db/migrations/013_renewal_followups.sql`、`internal/httpapi/followups.go`、`privacy.go` | 机器可检验：`TestDashboardAttentionPagingAndFollowup`；只读 403 与脱敏断言 |
+| O4 | 覆盖恢复必须提交确认词 `清空并恢复`（缺失/错误返回 400 `BACKUP_CONFIRM`），合并恢复不需要；备份导出/检查/恢复/安全副本下载与月度清单导出写审计；备份超 7 天标黄、超 14 天标红；`/api/system/status` 返回三盏灯、overall、alerts 与修复入口；卡死 `sending` 租约在投递开始时回收并计为告警 | `internal/httpapi/backup.go`、`health.go`、`scheduler.go`、`web/static/data.js`、`settings.js` | 机器可检验：`TestStatusLightsBackupGuardsAndAudit`、全部备份测试；CI Playwright 设置页用例 |
+| O5 | 慢请求（默认 ≥800ms，可由 `MAINTENANCE_SLOW_REQUEST_MS` 调整）输出 `slow_request` Warn；请求/panic 日志中的密码、令牌、Authorization、Cookie、confirm 等敏感键值被替换为 `***` | `internal/httpapi/middleware.go` | 机器可检验：`TestRedactLogTextMasksCredentials` |
+| O6 | 前端按职责拆为 `core.js`/`dashboard.js`/`devices.js`/`settings.js`/`app.js`，CSS 使用 `:root` 设计变量并支持打印；所有静态 JS 无原生 `alert/confirm/prompt` 且无旧全局推送表单；CI 运行 Go 1.26、阻断式 `govulncheck` 与 Playwright 浏览器回归 | `web/static/*.js`、`app.css`、`index.html`、`.github/workflows/ci.yml`、`tests/browser/` | 机器可检验：`TestStaticAssetsAvoidInlineHandlersAndCarryNewPanels`、`TestStaticAssetsServeTheCurrentBuild`、`TestEditorAssetsAreServed`、`TestNotificationUXAssets`、`TestDownloadReadsTheResponseBody`；Goja 语法解析；CI Playwright |

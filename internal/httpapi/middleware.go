@@ -4,14 +4,39 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const requestIDKey contextKey = "request_id"
+
+// slowRequestThreshold is the default limit above which a request is logged
+// as a warning so slow endpoints can be spotted before users complain.
+var slowRequestThreshold = 800 * time.Millisecond
+
+func init() {
+	if raw := strings.TrimSpace(os.Getenv("MAINTENANCE_SLOW_REQUEST_MS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			slowRequestThreshold = time.Duration(n) * time.Millisecond
+		}
+	}
+}
+
+var sensitiveLogPattern = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|confirm)=([^&\s"']+)`)
+
+// redactLogText masks credential-looking key/value pairs before a string
+// reaches the process log. Query strings and bodies are never logged, but a
+// panic message or an error might embed one.
+func redactLogText(text string) string {
+	return sensitiveLogPattern.ReplaceAllString(text, "$1=***")
+}
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -65,18 +90,24 @@ func (s *Server) requestContext(next http.Handler) http.Handler {
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
+		elapsed := time.Since(start)
+		slow := elapsed >= slowRequestThreshold
 		attrs := []any{
 			"request_id", reqID,
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", redactLogText(r.URL.Path),
 			"status", rec.status,
 			"bytes", rec.bytes,
-			"duration_ms", float64(time.Since(start).Microseconds()) / 1000,
+			"duration_ms", float64(elapsed.Microseconds()) / 1000,
 			"client_ip", ip,
+			"slow", slow,
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" && r.URL.Path != "/api/health/live" {
+		switch {
+		case slow:
+			slog.Default().WarnContext(ctx, "slow_request", attrs...)
+		case strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" && r.URL.Path != "/api/health/live":
 			slog.Default().InfoContext(ctx, "http_request", attrs...)
-		} else {
+		default:
 			slog.Default().DebugContext(ctx, "http_request", attrs...)
 		}
 	})
@@ -88,7 +119,7 @@ func (s *Server) recoverPanics(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				slog.ErrorContext(r.Context(), "http_panic", "panic", rec, "path", r.URL.Path, "request_id", requestIDOf(r.Context()), "stack", string(debug.Stack()))
+				slog.ErrorContext(r.Context(), "http_panic", "panic", redactLogText(fmt.Sprint(rec)), "path", redactLogText(r.URL.Path), "request_id", requestIDOf(r.Context()), "stack", redactLogText(string(debug.Stack())))
 				fail(w, http.StatusInternalServerError, "INTERNAL", "服务器内部错误")
 			}
 		}()

@@ -28,7 +28,8 @@ func newTestServer(t *testing.T) (*httptest.Server, string) {
 // request.
 func newTestServerWithDB(t *testing.T) (*httptest.Server, *sql.DB) {
 	t.Helper()
-	database, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
+	dbPath := filepath.Join(t.TempDir(), "api.db")
+	database, err := db.Open(dbPath)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -44,7 +45,7 @@ func newTestServerWithDB(t *testing.T) (*httptest.Server, *sql.DB) {
 
 	cfg := config.Config{Timezone: "Asia/Shanghai"}
 	cfg.HTTP.SessionHours = 24
-	server := httptest.NewServer(New(database, "", cfg).Handler())
+	server := httptest.NewServer(New(database, dbPath, cfg).Handler())
 	t.Cleanup(server.Close)
 	return server, database
 }

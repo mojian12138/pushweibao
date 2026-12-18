@@ -229,7 +229,7 @@ func TestStaticAssetsAvoidInlineHandlersAndCarryNewPanels(t *testing.T) {
 		return string(raw)
 	}
 	inlineHandler := regexp.MustCompile(`(?i)<[a-z][^>]*\son[a-z]+\s*=`)
-	for _, name := range []string{"app.js", "notifications.js", "editor.js", "strategy-editor.js", "data.js", "logs.js", "device-test.js", "token-test.js", "index.html"} {
+	for _, name := range []string{"core.js", "app.js", "dashboard.js", "devices.js", "settings.js", "notifications.js", "editor.js", "strategy-editor.js", "data.js", "logs.js", "device-test.js", "token-test.js", "index.html"} {
 		body := fetch(name)
 		if match := inlineHandler.FindString(body); match != "" {
 			t.Errorf("%s contains an inline event handler forbidden by CSP: %q", name, match)
@@ -238,14 +238,17 @@ func TestStaticAssetsAvoidInlineHandlersAndCarryNewPanels(t *testing.T) {
 			t.Errorf("%s contains a javascript: URL forbidden by CSP", name)
 		}
 	}
-	app := fetch("app.js")
+	app := ""
+	for _, name := range []string{"core.js", "app.js", "dashboard.js", "devices.js", "settings.js"} {
+		app += fetch(name)
+	}
 	for _, marker := range []string{"runtimePanel", "运行状态", "/system/status", "retry-render"} {
 		if !strings.Contains(app, marker) {
-			t.Errorf("app.js is missing %q", marker)
+			t.Errorf("page scripts are missing %q", marker)
 		}
 	}
 	data := fetch("data.js")
-	for _, marker := range []string{"dataExportEncrypted", "MRBAK1", "isEncryptedBackup", "askBackupPassword", "inspectBackupFile", "handleBackupFile", "dataDrop", "/backup/export", "/backup/inspect"} {
+	for _, marker := range []string{"dataExportEncrypted", "MRBAK1", "isEncryptedBackup", "askBackupPassword", "inspectBackupFile", "handleBackupFile", "dataDrop", "/backup/export", "/backup/inspect", "askRestorePhrase", "confirm_phrase", "renewal_followups", "key_separation"} {
 		if !strings.Contains(data, marker) {
 			t.Errorf("data.js is missing %q", marker)
 		}

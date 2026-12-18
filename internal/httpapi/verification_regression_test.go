@@ -332,7 +332,7 @@ func TestDeletesRetryAndSafetyBackupDownload(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("export backup status=%d", status)
 	}
-	status, body := multipartUpload(t, server, cookie, csrf, "/api/backup/restore", nil, "backup.json", backup)
+	status, body := multipartUpload(t, server, cookie, csrf, "/api/backup/restore", map[string]string{"confirm": restoreConfirmPhrase}, "backup.json", backup)
 	if status != http.StatusOK {
 		t.Fatalf("restore backup: %d %s", status, body)
 	}

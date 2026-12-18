@@ -53,6 +53,7 @@ var backupTables = []string{
 	"projects",
 	"devices",
 	"device_maintenance_costs",
+	"renewal_followups",
 	"strategies",
 	"device_strategies",
 	"push_templates",
@@ -67,6 +68,7 @@ var backupLabels = map[string]string{
 	"projects":                 "项目",
 	"devices":                  "设备",
 	"device_maintenance_costs": "设备维保金额",
+	"renewal_followups":        "续保跟进记录",
 	"strategies":               "通知策略",
 	"device_strategies":        "设备与策略关联",
 	"push_templates":           "推送模板",
@@ -243,12 +245,24 @@ func (s *Server) exportBackup(w http.ResponseWriter, r *http.Request) {
 		log.Printf("write backup: %v", err)
 		return
 	}
+	s.recordBackupExport(r)
 	s.auditMutation(r, systemlog.CategoryData, "backup_exported", "database", 0, backupDetail(meta.Counts))
+}
+
+// recordBackupExport remembers when the administrator last downloaded a
+// backup, so the dashboard can warn when it is overdue.
+func (s *Server) recordBackupExport(r *http.Request) {
+	at := time.Now().In(s.businessLocation()).Format(time.RFC3339)
+	_, _ = s.db.ExecContext(r.Context(), `INSERT INTO settings(key,value) VALUES('backup.last_export_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, at)
 }
 
 // importBackup reads a file written by exportBackup and puts it back.
 // Read upload limits shared by restore and the pre-restore inspection. A
 // backup can be a few tens of megabytes once it carries years of devices.
+// restoreConfirmPhrase is the phrase the operator has to type before a
+// replace restore clears the current data.
+const restoreConfirmPhrase = "清空并恢复"
+
 const (
 	maxBackupBytes        = 128 << 20
 	maxBackupFormMemory   = 32 << 20
@@ -321,6 +335,7 @@ func (s *Server) inspectBackup(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "BACKUP_INVALID", err.Error())
 		return
 	}
+	s.auditMutation(r, systemlog.CategoryData, "backup_inspected", "database", 0, fmt.Sprintf("备份时间=%s 加密=%t", bundle.Meta.CreatedAt, encrypted))
 	ok(w, map[string]any{"source": bundle.Meta, "encrypted": encrypted})
 }
 
@@ -365,6 +380,7 @@ func (s *Server) exportEncryptedBackup(w http.ResponseWriter, r *http.Request) {
 		log.Printf("write encrypted backup: %v", err)
 		return
 	}
+	s.recordBackupExport(r)
 	s.auditMutation(r, systemlog.CategoryData, "backup_exported_encrypted", "database", 0, backupDetail(meta.Counts))
 }
 
@@ -439,6 +455,13 @@ func (s *Server) importBackup(w http.ResponseWriter, r *http.Request) {
 	mode := strings.TrimSpace(r.FormValue("mode"))
 	if mode != "merge" {
 		mode = "replace"
+	}
+	// Replacing the data wipes what is there now. It cannot happen on a
+	// stray click: the caller must repeat the exact phrase shown in the
+	// confirmation dialog. Merge is additive and does not need it.
+	if mode == "replace" && strings.TrimSpace(r.FormValue("confirm")) != restoreConfirmPhrase {
+		fail(w, http.StatusBadRequest, "BACKUP_CONFIRM", "覆盖恢复需要输入确认词“"+restoreConfirmPhrase+"”")
+		return
 	}
 	bundle, err := parseBackup(bytes.NewReader(plain))
 	if err != nil {
@@ -860,7 +883,18 @@ func (s *Server) backupInfo(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, err)
 		return
 	}
-	ok(w, map[string]any{"counts": items, "safety": safety, "format": backupFormat, "version": backupVersion, "encrypted_supported": true})
+	backupState := s.latestBackupInfo(r.Context())
+	ok(w, map[string]any{
+		"counts": items, "safety": safety, "format": backupFormat, "version": backupVersion,
+		"encrypted_supported": true,
+		"latest":              backupState,
+		"restore_confirm":     restoreConfirmPhrase,
+		"key_separation": map[string]any{
+			"required": true,
+			"title":    "主密钥必须和数据库分开备份",
+			"message":  "推送令牌使用主密钥加密（maintenance.key 文件，或环境变量 MAINTENANCE_SECRET_KEY）。备份文件里没有这把密钥，请把主密钥文件单独保存在安全的地方；如果丢失主密钥，所有已保存的推送令牌都需要重新录入。",
+		},
+	})
 }
 
 func (s *Server) downloadSafetyBackup(w http.ResponseWriter, r *http.Request) {
@@ -877,6 +911,7 @@ func (s *Server) downloadSafetyBackup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment; filename="+name)
 	w.Header().Set("Cache-Control", "no-store")
+	s.auditMutation(r, systemlog.CategoryData, "backup_safety_downloaded", "database", 0, "副本="+name)
 	http.ServeFile(w, r, path)
 }
 

@@ -885,6 +885,14 @@ func absDays(n int) int {
 }
 
 func (s *Scheduler) Deliver(ctx context.Context) error {
+	// Reclaim sends whose lease has expired before picking new work. This
+	// runs on every delivery tick, so a crashed worker no longer leaves a
+	// message stuck in "sending" until the next full scan.
+	if res, e := s.DB.ExecContext(ctx, `UPDATE notification_outbox SET status='failed',last_error='投递租约过期，已自动回收',next_attempt=CURRENT_TIMESTAMP WHERE status='sending' AND next_attempt<=CURRENT_TIMESTAMP`); e != nil {
+		return e
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("reclaimed %d expired sending lease(s)", n)
+	}
 	defaults := s.pushDefaults(ctx)
 	retryLimit := retryLimitOf(defaults["retry_limit"])
 	rows, err := s.DB.QueryContext(ctx, `SELECT id,recipient,title,message,COALESCE(token_id,0),attempts,format,strategy_name,trigger_point,project_name,token_name,channel_detail FROM notification_outbox WHERE status IN ('pending','failed') AND next_attempt<=CURRENT_TIMESTAMP AND (attempts < ? OR last_error NOT LIKE '已达到重试上限%') AND last_error NOT LIKE '永久错误%' ORDER BY id LIMIT 50`, retryLimit)

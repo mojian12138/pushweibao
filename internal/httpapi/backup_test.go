@@ -68,6 +68,11 @@ func postBackup(t *testing.T, server *httptest.Server, cookie *http.Cookie, csrf
 		if err = writer.WriteField("mode", mode); err != nil {
 			t.Fatal(err)
 		}
+		if mode == "replace" {
+			if err = writer.WriteField("confirm", restoreConfirmPhrase); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if err = writer.Close(); err != nil {
 		t.Fatal(err)

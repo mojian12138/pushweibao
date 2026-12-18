@@ -204,7 +204,7 @@ func TestEncryptedBackupExportInspectAndRestore(t *testing.T) {
 	if _, err = database.Exec(`DELETE FROM projects`); err != nil {
 		t.Fatal(err)
 	}
-	status, raw = uploadBackup(t, server, cookie, csrf, "/api/backup/restore", "backup.mrbak", sealed, map[string]string{"mode": "replace", "password": "WrongPassword123"})
+	status, raw = uploadBackup(t, server, cookie, csrf, "/api/backup/restore", "backup.mrbak", sealed, map[string]string{"mode": "replace", "password": "WrongPassword123", "confirm": restoreConfirmPhrase})
 	if status != http.StatusBadRequest {
 		t.Fatalf("restore with wrong password: status=%d body=%s", status, raw)
 	}
@@ -212,7 +212,7 @@ func TestEncryptedBackupExportInspectAndRestore(t *testing.T) {
 	if err = database.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("wrong password changed data: count=%d err=%v", count, err)
 	}
-	status, raw = uploadBackup(t, server, cookie, csrf, "/api/backup/restore", "backup.mrbak", sealed, map[string]string{"mode": "replace", "password": password})
+	status, raw = uploadBackup(t, server, cookie, csrf, "/api/backup/restore", "backup.mrbak", sealed, map[string]string{"mode": "replace", "password": password, "confirm": restoreConfirmPhrase})
 	if status != http.StatusOK {
 		t.Fatalf("encrypted restore status=%d body=%s", status, raw)
 	}

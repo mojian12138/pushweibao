@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24.x'
+          go-version: '1.26.x'
           cache: true
       - name: Check formatting
         run: |
@@ -38,18 +38,78 @@ jobs:
           ./maintenance-reminder -config config.example.yaml -check-config
 
   vuln:
-    # Advisory while the module pins Go 1.24: the patched releases of the Go
-    # standard library, golang.org/x/net and excelize require Go 1.26.
-    # Findings are tracked in docs/VERIFICATION.md.
+    # Blocking: the module targets Go 1.26 and the patched x/net/excelize
+    # releases, so any new reachable vulnerability fails the build.
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.24.x'
+          go-version: '1.26.x'
           cache: true
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
       - name: Scan dependencies and standard library
         run: govulncheck ./...
+
+  browser:
+    # Playwright runs only in CI; Node is never part of the production runtime.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tests/browser/package.json
+      - name: Install Playwright and Chromium
+        working-directory: tests/browser
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Start throw-away server (no PushPlus token, no catch-up scan)
+        run: |
+          workdir="$(mktemp -d)"
+          cat > "$workdir/config.yaml" <<'YAML'
+          http:
+            listen: 127.0.0.1:21081
+            session_hours: 12
+            secure_cookie: false
+          database: maintenance.db
+          timezone: Asia/Shanghai
+          reminder_scan_interval: 24h
+          reminder_catch_up_window: 0s
+          retention_days: 1
+          pushplus_token: ""
+          YAML
+          CGO_ENABLED=0 go build -trimpath -o "$workdir/maintenance-reminder" ./cmd/maintenance-reminder
+          go run ./tests/browser/seed -db "$workdir/maintenance.db"
+          (cd "$workdir" && exec ./maintenance-reminder -config config.yaml > server.log 2>&1) &
+          echo $! > "$workdir/server.pid"
+          echo "SERVER_DIR=$workdir" >> "$GITHUB_ENV"
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:21081/api/health > /dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:21081/api/health
+      - name: Run Playwright browser regression tests
+        working-directory: tests/browser
+        env:
+          BASE_URL: http://127.0.0.1:21081
+        run: npx playwright test
+      - name: Stop server
+        if: always()
+        run: |
+          if [ -f "$SERVER_DIR/server.pid" ]; then kill "$(cat "$SERVER_DIR/server.pid")" || true; fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: tests/browser/playwright-report

@@ -29,3 +29,8 @@ maintenance.key
 
 # 本地构建缓存
 /.gocache/
+
+# Playwright browser test outputs (CI installs Node separately)
+/tests/browser/node_modules/
+/tests/browser/playwright-report/
+/tests/browser/test-results/

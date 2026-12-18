@@ -394,6 +394,7 @@ func (s *Server) buildMilestoneWindow(format string, deviceID int64, windowDays 
 			}
 		}
 	}
+	today := s.today()
 	rows, e := s.db.Query(`SELECT d.id,COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.notes,COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),'')
 		FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE d.status='active' ORDER BY d.maintenance_end LIMIT 500`)
 	if e != nil {
@@ -413,7 +414,7 @@ func (s *Server) buildMilestoneWindow(format string, deviceID int64, windowDays 
 		if deviceID > 0 && id != deviceID {
 			continue
 		}
-		days := s.daysUntil(end)
+		days := daysBetween(today, end)
 		if days < 0 || days > widest {
 			continue
 		}
@@ -452,10 +453,11 @@ func (s *Server) buildPreviewSummary(r *http.Request, itemTemplate, format strin
 		itemTemplate = DefaultItemTemplate
 	}
 	out := template.Summary{Month: s.currentMonth()}
+	today := s.today()
 	rows, e := s.db.Query(`SELECT COALESCE(NULLIF(p.name,''),'单采'),COALESCE(p.customer,''),COALESCE(p.contact,''),d.vendor,d.model,d.serial_number,d.maintenance_end,d.notes,COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),'')
 		FROM devices d LEFT JOIN projects p ON p.id=d.project_id
 		WHERE d.status='active' AND (d.maintenance_end<date(?) OR d.maintenance_end<=date(?, '+' || ? || ' day'))
-		ORDER BY d.maintenance_end LIMIT 50`, s.today(), s.today(), horizon)
+		ORDER BY d.maintenance_end LIMIT 50`, today, today, horizon)
 	if e != nil {
 		return out, nil, e
 	}
@@ -468,7 +470,7 @@ func (s *Server) buildPreviewSummary(r *http.Request, itemTemplate, format strin
 			return out, nil, e
 		}
 		d.End = end
-		days := s.daysUntil(end)
+		days := daysBetween(today, end)
 		if out.Device.Project == "" {
 			out.Device = d
 			out.Days = days
@@ -502,14 +504,16 @@ func (s *Server) daysUntil(end string) int {
 	return int(a.Sub(b).Hours() / 24)
 }
 
-// today returns the current date in the configured timezone.
+// today returns the current date in the business timezone. The timezone
+// saved in the settings table wins over the config file, matching the
+// scheduler and the dashboard.
 func (s *Server) today() string {
-	return time.Now().In(mustLocation(s.cfg.Timezone)).Format("2006-01-02")
+	return time.Now().In(s.businessLocation()).Format("2006-01-02")
 }
 
-// currentMonth returns the current month in the configured timezone.
+// currentMonth returns the current month in the business timezone.
 func (s *Server) currentMonth() string {
-	return time.Now().In(mustLocation(s.cfg.Timezone)).Format("2006-01")
+	return time.Now().In(s.businessLocation()).Format("2006-01")
 }
 
 // DefaultItemTemplate is the layout of one line of the monthly summary.

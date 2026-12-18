@@ -3,9 +3,41 @@ package httpapi
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+// fetchStaticAsset reads one embedded static file from a test server.
+func fetchStaticAsset(t *testing.T, server *httptest.Server, name string) string {
+	t.Helper()
+	res, err := http.Get(server.URL + "/static/" + name)
+	if err != nil {
+		t.Fatalf("fetch %s: %v", name, err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("%s status %d", name, res.StatusCode)
+	}
+	return string(body)
+}
+
+// pageJS is every page script after the split of app.js into one file per
+// concern. Checks that protect the UI read the aggregate so a marker cannot
+// disappear just because it moved to another file.
+func pageJS(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+	var b strings.Builder
+	for _, name := range []string{"core.js", "app.js", "dashboard.js", "devices.js", "settings.js"} {
+		b.WriteString(fetchStaticAsset(t, server, name))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
 
 // TestStaticAssetsServeTheCurrentBuild guards against shipping a binary whose
 // embedded UI is out of sync with the Go code around it.
@@ -27,20 +59,33 @@ func TestStaticAssetsServeTheCurrentBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read app.js: %v", err)
 	}
-	js := string(body)
+	_ = body
+	js := pageJS(t, server)
 
 	// Every one of these belongs to the push token work; if the UI is stale the
 	// page silently falls back to the old single-token form.
 	for _, marker := range []string{"'/push-tokens'", "tokenModal", "push_token_id", "token_masked", "令牌管理", "dataPanel", "wireDataPanel", "/backup/info", "psRes.data", "device-options", "toggleAllProjects", "project_mode", "project_info", "toggle-project-info", "projectEditFields", "partner_company", "customer_phone", "toggleExistingProjectInfo", "toggleNewProjectInfo", "existingProjectInfoWrap", "newProjectInfoFields", "展开项目信息", "隐藏项目信息", "d.project_info&&d.project_info.owner", "x.data.warnings"} {
 		if !strings.Contains(js, marker) {
-			t.Errorf("the embedded app.js is missing %q", marker)
+			t.Errorf("the embedded page scripts are missing %q", marker)
 		}
 	}
 	// The device form no longer repeats owner/contract_no: the project
 	// section is the single editor for both.
 	for _, forbidden := range []string{`name="owner"`, `name="contract_no"`, `owner:f.get('owner')`, `contract_no:f.get('contract_no')`} {
 		if strings.Contains(js, forbidden) {
-			t.Errorf("the embedded app.js still has duplicate device field %q", forbidden)
+			t.Errorf("the embedded page scripts still have duplicate device field %q", forbidden)
+		}
+	}
+	// The new owner-facing pieces: attention list, status lights, follow-up,
+	// monthly renewal export/print, page pagination/sorting and backup guards.
+	for _, marker := range []string{
+		"优先处理清单", "复制催办话术", "记录跟进", "openFollowupModal", "导出 Excel", "打印本月清单",
+		"data-filter", "chart-conclusion", "statusLightsPanel", "fix-btn", "goPage",
+		"nextPage", "prevPage", "pageSize", "sortOptions", "followupBadge", "askRestorePhrase", "renewal_followups",
+	} {
+		all := js + fetchStaticAsset(t, server, "data.js")
+		if !strings.Contains(all, marker) {
+			t.Errorf("the embedded new UI is missing %q", marker)
 		}
 	}
 }
@@ -51,7 +96,7 @@ func TestStaticAssetsServeTheCurrentBuild(t *testing.T) {
 func TestEditorAssetsAreServed(t *testing.T) {
 	server, _ := newTestServer(t)
 
-	for _, name := range []string{"editor.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js", "data.js"} {
+	for _, name := range []string{"core.js", "editor.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js", "data.js", "dashboard.js", "devices.js", "settings.js"} {
 		res, err := http.Get(server.URL + "/static/" + name)
 		if err != nil {
 			t.Fatalf("fetch %s: %v", name, err)
@@ -76,7 +121,7 @@ func TestEditorAssetsAreServed(t *testing.T) {
 	defer res.Body.Close()
 	body, _ := io.ReadAll(res.Body)
 	html := string(body)
-	for _, name := range []string{"editor.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js", "data.js", "app.js"} {
+	for _, name := range []string{"core.js", "editor.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js", "data.js", "dashboard.js", "devices.js", "settings.js", "app.js"} {
 		if !strings.Contains(html, "/static/"+name) {
 			t.Errorf("index.html does not load %s", name)
 		}
@@ -112,19 +157,10 @@ func TestEditorOffersTheBuiltinMarkers(t *testing.T) {
 // A download has to take the bytes.
 func TestDownloadReadsTheResponseBody(t *testing.T) {
 	server, _ := newTestServer(t)
-	res, err := http.Get(server.URL + "/static/app.js")
-	if err != nil {
-		t.Fatalf("fetch app.js: %v", err)
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("read app.js: %v", err)
-	}
-	js := string(body)
+	js := fetchStaticAsset(t, server, "core.js")
 	start := strings.Index(js, "async function download(")
 	if start < 0 {
-		t.Fatal("app.js has no download helper")
+		t.Fatal("core.js has no download helper")
 	}
 	end := strings.Index(js[start:], "\n}")
 	if end < 0 {
@@ -279,7 +315,7 @@ func TestNotificationUXAssets(t *testing.T) {
 			t.Errorf("notifications.js is missing %q", marker)
 		}
 	}
-	app := fetch("app.js")
+	app := pageJS(t, server)
 	for _, marker := range []string{
 		`function toast`, `function confirmDialog`, `role="alertdialog"`, `aria-modal`,
 		`_onClose`, `focusableIn`, `e.key==='Escape'`, `登录已失效`,
@@ -287,14 +323,14 @@ func TestNotificationUXAssets(t *testing.T) {
 		`function tokenTable`, `令牌管理`, `新增令牌`,
 	} {
 		if !strings.Contains(app, marker) {
-			t.Errorf("app.js is missing %q", marker)
+			t.Errorf("page scripts are missing %q", marker)
 		}
 	}
 	// Push configuration lives on the tokens themselves; the old global
 	// "推送默认设置" form must not come back into the settings page.
 	for _, forbidden := range []string{`推送默认设置`, `id="settingsForm"`, `name="push.channel"`, `name="timezone"`} {
 		if strings.Contains(app, forbidden) {
-			t.Errorf("app.js still carries the removed global push settings form %q", forbidden)
+			t.Errorf("page scripts still carry the removed global push settings form %q", forbidden)
 		}
 	}
 	editor := fetch("editor.js")
@@ -312,7 +348,8 @@ func TestNotificationUXAssets(t *testing.T) {
 		`.tabs`, `.tab-count`, `.toast-root`, `.switch-inline`, `.modal-sticky`,
 		`.editor-steps`, `.preview-clamp`, `.diff-del`, `.diff-add`, `.test-result`,
 		`.field-error`, `:focus-visible`, `@media(max-width:700px)`, `.state-box`,
-		`.notice-warn`,
+		`.notice-warn`, `:root`, `--color-primary`, `.attention-card`, `.lights-grid`,
+		`@media print`, `#printArea`,
 	} {
 		if !strings.Contains(css, marker) {
 			t.Errorf("app.css is missing %q", marker)
@@ -323,7 +360,7 @@ func TestNotificationUXAssets(t *testing.T) {
 		t.Error("index.html does not carry the toast container")
 	}
 	// Native blocking dialogs are replaced by the toast and confirm helpers.
-	for _, name := range []string{"app.js", "notifications.js", "editor.js", "data.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js"} {
+	for _, name := range []string{"core.js", "app.js", "dashboard.js", "devices.js", "settings.js", "notifications.js", "editor.js", "data.js", "strategy-editor.js", "device-test.js", "token-test.js", "logs.js"} {
 		body := fetch(name)
 		for _, forbidden := range []string{"alert(", "confirm(", "prompt("} {
 			if strings.Contains(body, forbidden) {

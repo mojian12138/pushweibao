@@ -362,3 +362,49 @@ make release VERSION=vtest && (cd dist && sha256sum -c SHA256SUMS)
 ### 依赖漏洞扫描结果与已知事项
 
 `govulncheck v1.1.4 ./...` 当前报告 58 条影响路径：44 条来自 Go 1.24.6 标准库（修复版本为 Go 1.26.x），以及 `github.com/xuri/excelize/v2@v2.9.1`（14 条）和 `golang.org/x/net@v0.42.0`（9 条，部分与标准库条目重叠）。这些依赖的已修复版本（excelize v2.11.1、x/net v0.60+/v0.64）均要求 Go 1.26，而当前运行环境仅提供 Go 1.24.6，因此本轮保持 `go 1.24.0` 兼容构建，将 CI 的 govulncheck 配置为提示项并在 `.github/workflows/ci.yml` 注明升级路线；后续将 Go 工具链升级到 1.26 后应同步升级依赖并移除 `continue-on-error`。
+
+---
+
+## 11. 老板化看板、续保跟进、可观测性与 Go 1.26 升级
+
+验证日期：2026-12-18。基线提交：`ae46ce9`。新增迁移 013，仍保持纯 Go、内嵌静态资源、SQLite 架构；Node 仅用于 CI 的 Playwright 回归，不进入生产运行时。
+
+### 改动摘要
+
+1. **看板与老板视角**：登录默认打开「今天要关注的事」，顶部红黄绿灯状态面板（提醒服务/消息推送/数据备份，带修复入口）；四类互斥统计卡（已过期、30 天内、31–90 天、90 天后）+ 规则说明；「优先处理清单」按紧迫度排序，含复制催办话术和记录跟进；本月续保清单弹窗/Excel 导出/打印；高级筛选默认收起；环形图与 12 个月柱状图带结论并支持下钻；移动端设备表卡片化、打印样式与 `:root` CSS 设计变量。
+2. **续保跟进与只读脱敏**：迁移 `013_renewal_followups.sql` 新增 `renewal_followups`；`PUT/POST /api/devices/{id}/followup`，校验状态/金额/日期，写 `followup_updated` 审计；设备创建/更新可携带跟进；`/api/dashboard` 与 `/api/devices` 返回跟进；`privacy.go` 对只读账号脱敏项目/设备/看板/月度清单中的手机号、邮箱、备注、跟进金额与备注。
+3. **接口与统计口径**：统一业务时区 `businessLocation/businessNow/daysBetween/monthRange`；`/api/dashboard` 一次返回 `summary`、`attention`、`monthly`（连续 12 个月补零）、`vendors`、旧统计字段兼容值与管理员 `system`；`/api/devices` 默认仍返回数组，带 `paged=1`/分页参数时返回 `{items,total,limit,offset,page,page_size,has_more,summary}` 并支持排序与新旧 bucket；新增 `GET /api/renewals/monthly` 与 `GET /api/renewals/monthly.xlsx`（导出写 `renewal_list_exported` 审计）。
+4. **可观测性与恢复安全**：`/api/health` 与 `/api/system/status` 增加三盏灯、`overall`、`alerts`、连续失败、永久失败、卡死 `sending` 租约、备份逾期（7 天黄/30 天红）与修复入口，未备份时明确提示「还没有下载过备份」；投递开始回收过期租约；慢请求阈值 `MAINTENANCE_SLOW_REQUEST_MS`（默认 800ms）记录 `slow_request`；日志敏感键值（password/token/authorization/cookie/confirm 等）替换为 `***`；覆盖恢复必须提交确认词 `清空并恢复`（缺失/错误 400 `BACKUP_CONFIRM`），合并恢复不需要；备份导出/检查/恢复/安全副本下载均写审计；`/api/backup/info` 增加 `latest`、`restore_confirm`、`key_separation`。
+5. **前端拆分与工程门禁**：`app.js` 拆为 `core.js`/`dashboard.js`/`devices.js`/`settings.js`/精简 `app.js`，更新 `index.html` 加载顺序与 `data.js` 恢复确认词/密钥提示/`renewal_followups` 标签；`static_test.go` 与 `security_hardening_test.go` 改为聚合检查拆分脚本并增加新 UI 标记；Go 1.26.12 + excelize v2.11.1 + x/net v0.64.0 等依赖升级；CI 升级到 Go 1.26.x，`govulncheck` 从提示项改为阻断项，新增仅 CI 运行的 Playwright 浏览器回归作业；发布工作流同步 Go 1.26.x。
+6. **测试补充**：新增 `owner_ux_test.go`（看板互斥统计/关注清单/补月/跟进 CRUD 与审计/分页排序/只读脱敏/月度清单与 Excel/状态灯/备份逾期/卡死租约/恢复确认词/安全副本下载审计/日志脱敏）；`tests/browser/` 新增 Playwright 配置、隔离数据库 seed 与 7 个浏览器用例；`newTestServerWithDB` 使用临时数据库路径隔离备份目录，避免测试间共享安全副本。
+
+### 自动化验证结果（Go 1.26.12）
+
+```sh
+gofmt -l .
+go build ./...
+go vet ./...
+go test ./... -count=1
+CGO_ENABLED=1 go test -race ./... -count=1
+govulncheck ./...            # golang.org/x/vuln/cmd/govulncheck@v1.11.0
+make release VERSION=vtest-r2 && (cd dist && sha256sum -c SHA256SUMS)
+./dist/maintenance-reminder-linux-amd64 -config config.example.yaml -check-config
+```
+
+- `gofmt -l .` 无输出；`go build ./...`、`go vet ./...` 通过；全部普通测试通过；`-race` 全包通过（`internal/httpapi` 约 146s；最终健康提示修正后对看板/状态灯/过滤测试再次 `-race` 通过）。
+- `govulncheck v1.11.0 ./...` 输出 **No vulnerabilities found**（此前 Go 1.24 下的 58 条影响路径已随 Go 1.26 与依赖升级清零）。
+- 前端 12 个静态 JS 文件（`app.js`、`core.js`、`dashboard.js`、`data.js`、`devices.js`、`settings.js`、`editor.js`、`notifications.js`、`strategy-editor.js`、`device-test.js`、`token-test.js`、`logs.js`）用临时 Goja 解析器全部 OK；静态契约测试通过。
+- `make release` 生成的 4 个平台二进制校验和全部 OK；`-version` 输出 `vtest-r2`；`-check-config` 通过。
+
+### 隔离黑盒与生产库副本迁移验证
+
+- 复制生产库（迁移 012，只读备份）到 `/tmp/opencode/verify5`，将 `push_tokens.token_value` 清空、`enabled=0`、`users.pushplus_token=''` 并删除 `push.*` 设置，配置 `reminder_scan_interval: 24h`、`reminder_catch_up_window: 0s`、无 `pushplus_token`，在 `127.0.0.1:21080` 启动新二进制；生产库与生产进程未被修改。
+- 启动自动应用 `013_renewal_followups.sql`；隔离副本上运行更新后的黑盒脚本：**198 项全部 PASS，0 FAIL**（原 188 项 + 看板 summary/补月、状态灯、恢复确认词缺失/错误校验、备份信息密钥分离提示等）。
+- 恢复确认词：`replace` 缺少或错误确认词返回 400 `BACKUP_CONFIRM`，提交 `清空并恢复` 后成功并生成 0600 安全副本；merge 恢复不需要确认词；备份导出/检查/恢复/安全副本下载与月度清单导出的审计由测试和黑盒脚本覆盖。
+- 透明说明：首次隔离准备脚本误用列名 `token`（实际为 `token_value`），导致 `/tmp/opencode/verify4` 副本短暂以复制来的加密令牌启动；启动扫描未产生任何新的 outbox 记录或投递尝试（副本中 2 条 `sent` 为生产历史），随即停止该实例、清空令牌字段，并在 `/tmp/opencode/verify5` 重新完成上述全部验证。**未向真实 PushPlus 发送消息。**
+
+### 已知事项与验证边界
+
+- 本地环境无 Node/npm 且网络受限，Playwright 用例已编写并接入 CI，但**本地未执行真实浏览器运行**；CI 作业使用隔离临时数据库、空令牌与关闭补发窗口，不会触发真实推送。浏览器回归的真实执行结果以首次 CI 运行为准。
+- 当前环境无可用 GitHub PAT 且无法访问 github.com，本轮提交仅保存在本地 Git，尚未推送到远程 `main`；`govulncheck` 在 CI 使用 `@latest`，本地验证使用 v1.11.0。
+- 本机 `go 1.26.12` 通过 `GOTOOLCHAIN=go1.26.12` 运行，`YAML` 配置与黑盒脚本均基于临时目录与临时数据库；上述验证为集成、静态契约与隔离黑盒级别，不构成形式化证明。

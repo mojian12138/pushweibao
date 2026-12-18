@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"maintenance-reminder/internal/auth"
@@ -26,6 +27,10 @@ type Server struct {
 	limiter *loginLimiter
 	// logger records the events that the log page shows.
 	logger *systemlog.Logger
+	// tz caches the business timezone so handlers that already hold the
+	// single database connection never need a second query to read it.
+	tzMu sync.RWMutex
+	tz   string
 }
 
 type envelope struct {
@@ -52,7 +57,32 @@ const userKey contextKey = "user"
 const remoteAddrKey contextKey = "remote_addr"
 
 func New(database *sql.DB, dbPath string, cfg config.Config) *Server {
-	return &Server{db: database, dbPath: dbPath, cfg: cfg, assets: assets.FS(), limiter: newLoginLimiter(), logger: &systemlog.Logger{DB: database}}
+	s := &Server{db: database, dbPath: dbPath, cfg: cfg, assets: assets.FS(), limiter: newLoginLimiter(), logger: &systemlog.Logger{DB: database}}
+	s.loadTimezone()
+	return s
+}
+
+func (s *Server) loadTimezone() {
+	tz := strings.TrimSpace(s.cfg.Timezone)
+	var saved string
+	if s.db != nil && s.db.QueryRow(`SELECT value FROM settings WHERE key='timezone'`).Scan(&saved) == nil && strings.TrimSpace(saved) != "" {
+		tz = strings.TrimSpace(saved)
+	}
+	if tz == "" {
+		tz = "Asia/Shanghai"
+	}
+	s.tzMu.Lock()
+	s.tz = tz
+	s.tzMu.Unlock()
+}
+
+func (s *Server) setTimezone(tz string) {
+	if strings.TrimSpace(tz) == "" {
+		return
+	}
+	s.tzMu.Lock()
+	s.tz = strings.TrimSpace(tz)
+	s.tzMu.Unlock()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -75,7 +105,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/devices/{id}", s.requireAdmin(http.HandlerFunc(s.updateDevice)))
 	mux.Handle("GET /api/devices/{id}", s.requireUser(http.HandlerFunc(s.getDevice)))
 	mux.Handle("DELETE /api/devices/{id}", s.requireAdmin(http.HandlerFunc(s.deleteDevice)))
+	mux.Handle("PUT /api/devices/{id}/followup", s.requireAdmin(http.HandlerFunc(s.updateFollowup)))
+	mux.Handle("POST /api/devices/{id}/followup", s.requireAdmin(http.HandlerFunc(s.updateFollowup)))
 	mux.Handle("GET /api/dashboard", s.requireUser(http.HandlerFunc(s.dashboard)))
+	mux.Handle("GET /api/renewals/monthly", s.requireUser(http.HandlerFunc(s.monthlyRenewals)))
+	mux.Handle("GET /api/renewals/monthly.xlsx", s.requireUser(http.HandlerFunc(s.exportMonthlyRenewals)))
 	mux.Handle("GET /api/strategies", s.requireUser(http.HandlerFunc(s.listStrategies)))
 	mux.Handle("POST /api/strategies", s.requireAdmin(http.HandlerFunc(s.createStrategy)))
 	mux.Handle("PUT /api/strategies/{id}", s.requireAdmin(http.HandlerFunc(s.updateStrategy)))

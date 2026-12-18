@@ -110,6 +110,7 @@ type Device struct {
 	MaintenanceCosts []MaintenanceCost `json:"maintenance_costs"`
 	MaintenanceTotal float64           `json:"maintenance_total"`
 	ProjectInfo      *ProjectInfo      `json:"project_info,omitempty"`
+	Followup         *RenewalFollowup  `json:"followup,omitempty"`
 }
 
 const maxMaintenanceCosts = 100
@@ -335,11 +336,15 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	out := []Project{}
+	isAdmin := currentUser(r).Role == "admin"
 	for rows.Next() {
 		var p Project
 		if err = rows.Scan(&p.ID, &p.Name, &p.Customer, &p.Contact, &p.CustomerPhone, &p.Notes, &p.ContractNo, &p.Owner, &p.PartnerType, &p.PartnerCompany, &p.PartnerContact, &p.PartnerPhone, &p.DeviceCount, &p.NearestDue); err != nil {
 			errorResponse(w, err)
 			return
+		}
+		if !isAdmin {
+			redactProjectForViewer(&p)
 		}
 		out = append(out, p)
 	}
@@ -426,56 +431,79 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	deleteByID(w, r, s, "projects", "项目")
 }
 func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	project := r.URL.Query().Get("project_id")
-	status := r.URL.Query().Get("status")
-	bucket := r.URL.Query().Get("bucket")
-	vendor := r.URL.Query().Get("vendor")
-	from, to := r.URL.Query().Get("from"), r.URL.Query().Get("to")
-	today := time.Now().In(mustLocation(s.timezone())).Format("2006-01-02")
+	ctx := r.Context()
+	params := r.URL.Query()
+	q := strings.TrimSpace(params.Get("q"))
+	project := params.Get("project_id")
+	status := params.Get("status")
+	bucket := strings.TrimSpace(params.Get("bucket"))
+	vendor := strings.TrimSpace(params.Get("vendor"))
+	from, to := params.Get("from"), params.Get("to")
+	now := s.businessNow()
+	today := now.Format("2006-01-02")
 	query := `SELECT d.id,COALESCE(d.project_id,0),COALESCE(p.name,''),COALESCE(p.customer,''),d.vendor,d.model,d.serial_number,d.maintenance_start,d.maintenance_end,d.status,d.notes,d.owner,d.contract_no,d.strategy_override,CAST(julianday(d.maintenance_end)-julianday(?) AS INTEGER),
 		COALESCE(p.contact,''),COALESCE(p.customer_phone,''),COALESCE(p.owner,''),COALESCE(p.contract_no,''),COALESCE(p.partner_type,''),COALESCE(p.partner_company,''),COALESCE(p.partner_contact,''),COALESCE(p.partner_phone,''),COALESCE(p.notes,'')
 		FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE 1=1`
+	countFrom := ` FROM devices d LEFT JOIN projects p ON p.id=d.project_id WHERE 1=1`
 	args := []any{today}
 	if project != "" {
 		switch project {
 		case "none", "null", "0":
 			query += ` AND d.project_id IS NULL`
+			countFrom += ` AND d.project_id IS NULL`
 		default:
 			query += ` AND d.project_id=?`
+			countFrom += ` AND d.project_id=?`
 			args = append(args, project)
 		}
 	}
 	if status != "" {
 		query += ` AND d.status=?`
+		countFrom += ` AND d.status=?`
 		args = append(args, status)
 	}
 	if vendor != "" {
 		query += ` AND d.vendor LIKE ?`
+		countFrom += ` AND d.vendor LIKE ?`
 		args = append(args, "%"+vendor+"%")
 	}
 	if from != "" {
 		query += ` AND d.maintenance_end>=?`
+		countFrom += ` AND d.maintenance_end>=?`
 		args = append(args, from)
 	}
 	if to != "" {
 		query += ` AND d.maintenance_end<=?`
+		countFrom += ` AND d.maintenance_end<=?`
 		args = append(args, to)
 	}
+	bucketClause := ""
 	switch bucket {
-	case "expired":
-		query += ` AND d.status='active' AND d.maintenance_end<?`
+	case "overdue", "expired":
+		bucketClause = ` AND d.status='active' AND d.maintenance_end<?`
 		args = append(args, today)
-	case "soon30":
-		query += ` AND d.status='active' AND d.maintenance_end>=? AND d.maintenance_end<=date(?,'+30 day')`
+	case "due30", "soon30":
+		bucketClause = ` AND d.status='active' AND d.maintenance_end>=? AND d.maintenance_end<=date(?,'+30 day')`
+		args = append(args, today, today)
+	case "due31_90":
+		bucketClause = ` AND d.status='active' AND d.maintenance_end>date(?,'+30 day') AND d.maintenance_end<=date(?,'+90 day')`
 		args = append(args, today, today)
 	case "soon90":
-		query += ` AND d.status='active' AND d.maintenance_end>=? AND d.maintenance_end<=date(?,'+90 day')`
+		bucketClause = ` AND d.status='active' AND d.maintenance_end>=? AND d.maintenance_end<=date(?,'+90 day')`
 		args = append(args, today, today)
-	case "active":
-		query += ` AND d.status='active' AND d.maintenance_end>=?`
+	case "safe":
+		bucketClause = ` AND d.status='active' AND d.maintenance_end>date(?,'+90 day')`
 		args = append(args, today)
+	case "active":
+		bucketClause = ` AND d.status='active' AND d.maintenance_end>=?`
+		args = append(args, today)
+	case "renewed":
+		bucketClause = ` AND d.status='renewed'`
+	case "retired":
+		bucketClause = ` AND d.status='retired'`
 	}
+	query += bucketClause
+	countFrom += bucketClause
 	if q != "" {
 		like := "%" + q + "%"
 		cols := []string{"d.vendor", "d.model", "d.serial_number", "p.name", "p.customer", "p.contact", "p.customer_phone", "d.owner", "p.owner", "d.contract_no", "p.contract_no", "d.notes", "p.notes", "p.partner_type", "p.partner_company", "p.partner_contact", "p.partner_phone"}
@@ -484,10 +512,44 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 			parts = append(parts, col+" LIKE ?")
 			args = append(args, like)
 		}
-		query += ` AND (` + strings.Join(parts, " OR ") + `)`
+		clause := ` AND (` + strings.Join(parts, " OR ") + `)`
+		query += clause
+		countFrom += clause
 	}
-	query += ` ORDER BY d.maintenance_end,d.id`
-	rows, err := s.db.QueryContext(r.Context(), query, args...)
+	orderBy, orderArgs := deviceOrder(params.Get("sort"), today)
+	query += orderBy
+	queryArgs := append(append([]any{}, args...), orderArgs...)
+
+	paged := params.Get("paged") == "1" || params.Get("page") != "" || params.Get("limit") != "" || params.Get("page_size") != ""
+	limit, offset, page := 20, 0, 1
+	if paged {
+		limit = 20
+		if raw := firstNonEmpty(params.Get("page_size"), params.Get("limit")); raw != "" {
+			if n, e := strconv.Atoi(raw); e == nil && n > 0 {
+				limit = n
+			}
+		}
+		if limit > 200 {
+			limit = 200
+		}
+		if raw := params.Get("offset"); raw != "" {
+			if n, e := strconv.Atoi(raw); e == nil && n > 0 {
+				offset = n
+			}
+		}
+		if raw := params.Get("page"); raw != "" {
+			if n, e := strconv.Atoi(raw); e == nil && n > 1 {
+				page = n
+				offset = (n - 1) * limit
+			}
+		} else {
+			page = offset/limit + 1
+		}
+		query += ` LIMIT ? OFFSET ?`
+		queryArgs = append(queryArgs, limit, offset)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		errorResponse(w, err)
 		return
@@ -514,19 +576,85 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, err)
 		return
 	}
-	// Close the rows before reading the amounts: the database has a single
-	// connection, so a second query while the rows are open would wait on
-	// itself.
+	// Close the rows before reading the related records: the database has a
+	// single connection, so a second query while the rows are open would
+	// wait on itself.
 	rows.Close()
-	costs, err := s.loadMaintenanceCosts(r.Context(), ids)
+	costs, err := s.loadMaintenanceCosts(ctx, ids)
 	if err != nil {
 		errorResponse(w, err)
 		return
 	}
+	followups, err := s.loadFollowups(ctx, ids)
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	isAdmin := currentUser(r).Role == "admin"
 	for i := range out {
 		fillMaintenanceCosts(&out[i], costs)
+		if f := followups[out[i].ID]; f != nil {
+			out[i].Followup = f
+		}
+		if !isAdmin {
+			redactDeviceForViewer(&out[i])
+		}
 	}
-	ok(w, out)
+	if !paged {
+		ok(w, out)
+		return
+	}
+	var counts struct {
+		Total, Active, Overdue, Due30, Renewed, Retired int
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),
+		COALESCE(SUM(status='active'),0),
+		COALESCE(SUM(status='active' AND maintenance_end<?),0),
+		COALESCE(SUM(status='active' AND maintenance_end>=? AND maintenance_end<=date(?,'+30 day')),0),
+		COALESCE(SUM(status='renewed'),0),
+		COALESCE(SUM(status='retired'),0)`+countFrom, append([]any{today, today, today}, args[1:]...)...).
+		Scan(&counts.Total, &counts.Active, &counts.Overdue, &counts.Due30, &counts.Renewed, &counts.Retired)
+	if err != nil {
+		errorResponse(w, err)
+		return
+	}
+	ok(w, map[string]any{
+		"items":     out,
+		"total":     counts.Total,
+		"limit":     limit,
+		"offset":    offset,
+		"page":      page,
+		"page_size": limit,
+		"has_more":  offset+len(out) < counts.Total,
+		"summary": map[string]int{
+			"total": counts.Total, "active": counts.Active, "overdue": counts.Overdue,
+			"due_30_days": counts.Due30, "renewed": counts.Renewed, "retired": counts.Retired,
+		},
+	})
+}
+
+// deviceOrder maps the sort parameter to a whitelisted SQL clause. The
+// argument list for date comparisons is returned separately so it can be
+// appended after the arguments of the filter.
+func deviceOrder(sort string, today string) (string, []any) {
+	switch strings.TrimSpace(sort) {
+	case "end_desc", "remaining_desc":
+		return ` ORDER BY d.maintenance_end DESC,d.id DESC`, nil
+	case "project":
+		return ` ORDER BY COALESCE(p.name,'') COLLATE NOCASE,d.maintenance_end,d.id`, nil
+	case "customer":
+		return ` ORDER BY COALESCE(p.customer,'') COLLATE NOCASE,d.maintenance_end,d.id`, nil
+	case "vendor":
+		return ` ORDER BY d.vendor COLLATE NOCASE,d.model COLLATE NOCASE,d.id`, nil
+	case "owner":
+		return ` ORDER BY COALESCE(NULLIF(p.owner,''),NULLIF(d.owner,''),'') COLLATE NOCASE,d.maintenance_end,d.id`, nil
+	case "status":
+		return ` ORDER BY d.status COLLATE NOCASE,d.maintenance_end,d.id`, nil
+	case "priority", "urgency":
+		return ` ORDER BY CASE WHEN d.status='active' AND d.maintenance_end<? THEN 0 WHEN d.status='active' AND d.maintenance_end<=date(?,'+7 day') THEN 1 WHEN d.status='active' AND d.maintenance_end<=date(?,'+30 day') THEN 2 WHEN d.status='active' AND d.maintenance_end<=date(?,'+90 day') THEN 3 ELSE 4 END,d.maintenance_end,d.id`, []any{today, today, today, today}
+	default:
+		return ` ORDER BY d.maintenance_end,d.id`, nil
+	}
 }
 
 func (s *Server) createDevice(w http.ResponseWriter, r *http.Request) {
@@ -538,6 +666,12 @@ func (s *Server) createDevice(w http.ResponseWriter, r *http.Request) {
 	if err := validateDevice(&d); err != nil {
 		fail(w, 400, "VALIDATION", err.Error())
 		return
+	}
+	if d.Followup != nil {
+		if err := normalizeFollowup(d.Followup); err != nil {
+			fail(w, 400, "VALIDATION", err.Error())
+			return
+		}
 	}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {
@@ -562,6 +696,13 @@ func (s *Server) createDevice(w http.ResponseWriter, r *http.Request) {
 	if err = insertMaintenanceCosts(r.Context(), tx, d.ID, d.MaintenanceCosts); err != nil {
 		errorResponse(w, err)
 		return
+	}
+	if d.Followup != nil {
+		if err = saveFollowup(r.Context(), tx, d.ID, d.Followup); err != nil {
+			errorResponse(w, err)
+			return
+		}
+		d.Followup.DeviceID = d.ID
 	}
 	if e = tx.Commit(); e != nil {
 		errorResponse(w, e)
@@ -614,6 +755,17 @@ func (s *Server) getDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fillMaintenanceCosts(&d, costs)
+	followups, e := s.loadFollowups(r.Context(), []int64{id})
+	if e != nil {
+		errorResponse(w, e)
+		return
+	}
+	if f := followups[id]; f != nil {
+		d.Followup = f
+	}
+	if currentUser(r).Role != "admin" {
+		redactDeviceForViewer(&d)
+	}
 	ok(w, d)
 }
 
@@ -642,6 +794,12 @@ func (s *Server) updateDevice(w http.ResponseWriter, r *http.Request) {
 	if err := validateDevice(&d); err != nil {
 		fail(w, 400, "VALIDATION", err.Error())
 		return
+	}
+	if d.Followup != nil {
+		if err := normalizeFollowup(d.Followup); err != nil {
+			fail(w, 400, "VALIDATION", err.Error())
+			return
+		}
 	}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {
@@ -677,6 +835,13 @@ func (s *Server) updateDevice(w http.ResponseWriter, r *http.Request) {
 	if e = insertMaintenanceCosts(r.Context(), tx, id, d.MaintenanceCosts); e != nil {
 		errorResponse(w, e)
 		return
+	}
+	if d.Followup != nil {
+		if e = saveFollowup(r.Context(), tx, id, d.Followup); e != nil {
+			errorResponse(w, e)
+			return
+		}
+		d.Followup.DeviceID = id
 	}
 	if e = tx.Commit(); e != nil {
 		errorResponse(w, e)
@@ -811,70 +976,6 @@ func mustLocation(name string) *time.Location {
 		return time.Local
 	}
 	return l
-}
-
-type summary struct {
-	Expired  int              `json:"expired"`
-	Within30 int              `json:"within_30_days"`
-	Within90 int              `json:"within_90_days"`
-	Active   int              `json:"maintenance_active"`
-	Vendors  []map[string]any `json:"vendors"`
-	Monthly  []map[string]any `json:"monthly"`
-}
-
-func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
-	today := time.Now().In(mustLocation(s.timezone())).Format("2006-01-02")
-	var v summary
-	err := s.db.QueryRow(`SELECT COALESCE(SUM(CASE WHEN maintenance_end<? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN maintenance_end>=? AND maintenance_end<=date(?,'+30 day') THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN maintenance_end>=? AND maintenance_end<=date(?,'+90 day') THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN maintenance_end>=? AND status='active' THEN 1 ELSE 0 END),0) FROM devices WHERE status='active'`, today, today, today, today, today, today).Scan(&v.Expired, &v.Within30, &v.Within90, &v.Active)
-	if err != nil {
-		errorResponse(w, err)
-		return
-	}
-	rows, err := s.db.Query(`SELECT vendor,COUNT(*) FROM devices WHERE status='active' GROUP BY vendor ORDER BY COUNT(*) DESC`)
-	if err != nil {
-		errorResponse(w, err)
-		return
-	}
-	v.Vendors = []map[string]any{}
-	for rows.Next() {
-		var n string
-		var c int
-		if err = rows.Scan(&n, &c); err != nil {
-			rows.Close()
-			errorResponse(w, err)
-			return
-		}
-		v.Vendors = append(v.Vendors, map[string]any{"name": n, "count": c})
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		errorResponse(w, err)
-		return
-	}
-	rows.Close()
-	rows, err = s.db.Query(`SELECT substr(maintenance_end,1,7),COUNT(*) FROM devices WHERE status='active' AND maintenance_end>=? GROUP BY substr(maintenance_end,1,7) ORDER BY 1 LIMIT 12`, today)
-	if err != nil {
-		errorResponse(w, err)
-		return
-	}
-	v.Monthly = []map[string]any{}
-	for rows.Next() {
-		var m string
-		var c int
-		if err = rows.Scan(&m, &c); err != nil {
-			rows.Close()
-			errorResponse(w, err)
-			return
-		}
-		v.Monthly = append(v.Monthly, map[string]any{"month": m, "count": c})
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		errorResponse(w, err)
-		return
-	}
-	rows.Close()
-	ok(w, v)
 }
 
 // StrategyLastPush is the latest queued message of a strategy, so the
@@ -1888,6 +1989,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		errorResponse(w, e)
 		return
 	}
+	if x.Timezone != "" {
+		s.setTimezone(x.Timezone)
+	}
 	changes := []string{}
 	if x.Timezone != "" {
 		changes = append(changes, "时区="+x.Timezone)
@@ -1946,11 +2050,13 @@ func (s *Server) globalToken(ctx context.Context) string {
 }
 
 func (s *Server) timezone() string {
-	var timezone string
-	if s.db.QueryRow(`SELECT value FROM settings WHERE key='timezone'`).Scan(&timezone) == nil && strings.TrimSpace(timezone) != "" {
-		return timezone
+	s.tzMu.RLock()
+	tz := s.tz
+	s.tzMu.RUnlock()
+	if strings.TrimSpace(tz) != "" {
+		return tz
 	}
-	return s.cfg.Timezone
+	return firstNonEmpty(s.cfg.Timezone, "Asia/Shanghai")
 }
 
 func firstNonEmpty(values ...string) string {

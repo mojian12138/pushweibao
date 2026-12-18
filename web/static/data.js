@@ -13,12 +13,16 @@ function dataPanel(info) {
   const counts = (dataState && dataState.counts) || [];
   const total = counts.reduce((sum, row) => sum + (row.count || 0), 0);
   const safety = (dataState && dataState.safety) || [];
+  const latest = (dataState && dataState.latest) || {};
+  const keySep = (dataState && dataState.key_separation) || null;
   return `
-  <section class="panel" style="margin-top:14px">
+  <section class="panel" id="dataBackup" style="margin-top:14px">
     <div class="panel-head">
       <h2>数据备份与恢复</h2>
       <span class="muted">一个文件就是全部数据，可以随时备份，换电脑或升级前先备份一次</span>
     </div>
+    ${latest.overdue ? `<div class="notice-warn data-notice"><strong>备份已逾期：</strong>最近一次备份${latest.age_hours ? `在 ${Number(latest.age_hours).toFixed(1)} 小时前` : '还没有记录'}，超过 ${latest.warn_days || 7} 天，请现在下载一次备份并保存到另一台电脑或网盘。</div>` : (latest.last_export_at ? `<p class="muted small">上次下载备份：${esc(latest.last_export_at)}${latest.age_hours ? `（${Number(latest.age_hours).toFixed(1)} 小时前）` : ''}</p>` : '')}
+    ${keySep ? `<div class="notice-info data-notice"><strong>${esc(keySep.title || '主密钥需要单独备份')}</strong><p>${esc(keySep.message || '备份文件里没有主密钥，请把主密钥文件单独保存在安全的地方。')}</p></div>` : ''}
     <div class="backup-grid">
       <div class="backup-card">
         <h3>① 备份数据</h3>
@@ -47,7 +51,7 @@ function dataPanel(info) {
           </div>
           <p class="muted small">也可以把备份文件直接拖到这里。</p>
         </div>
-        <p class="muted small">支持明文 .json 和加密 .mrbak 备份。覆盖恢复前，系统会自动把当前数据另存一份（仅本机管理员可读），放在服务器数据库旁边的 backups 目录，选错文件也能找回。</p>
+        <p class="muted small">支持明文 .json 和加密 .mrbak 备份。覆盖恢复前，系统会自动把当前数据另存一份（仅本机管理员可读），放在服务器数据库旁边的 backups 目录，选错文件也能找回。覆盖恢复需要输入确认词“${esc((dataState && dataState.restore_confirm) || '清空并恢复')}”。</p>
       </div>
     </div>
     ${safety.length ? `<div class="safety-list">
@@ -58,14 +62,6 @@ function dataPanel(info) {
       </tbody></table></div>
     </div>` : ''}
   </section>`;
-}
-
-// formatBytes writes a size the way a person reads it.
-function formatBytes(n) {
-  n = Number(n) || 0;
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1024 / 1024).toFixed(1) + ' MB';
 }
 
 // wireDataPanel attaches the buttons of the panel. It is called after the
@@ -234,23 +230,56 @@ async function handleBackupFile(file, onRestored) {
     return;
   }
   const mode = document.querySelector('input[name=restoreMode]:checked')?.value || 'replace';
-  if (!await confirmRestore(file, meta, mode, encrypted)) return;
-  await runRestore(file, mode, onRestored, password);
+  const phrase = (dataState && dataState.restore_confirm) || '清空并恢复';
+  const confirmation = await confirmRestore(file, meta, mode, encrypted, phrase);
+  if (!confirmation) return;
+  await runRestore(file, mode, onRestored, password, mode === 'replace' ? confirmation : '');
 }
 
 // confirmRestore describes the file in words and asks for a confirmation.
-async function confirmRestore(file, meta, mode, encrypted = false) {
+// Merge only needs a click; replace wipes current data, so the operator has
+// to type the exact phrase before the button becomes available.
+async function confirmRestore(file, meta, mode, encrypted = false, phrase = '清空并恢复') {
   const counts = meta.counts || {};
   const lines = Object.entries(counts).map(([table, n]) => `  ${BACKUP_LABELS[table] || table}：${n}`).join('\n');
   const head = mode === 'replace'
     ? '⚠️ 覆盖恢复会清空现有数据，然后写入这个备份里的内容。'
     : '合并恢复会保留现有数据，只补上备份里缺少的记录。';
   const escLine = text => esc(text).replace(/\n/g, '<br>');
-  return confirmDialog({
-    title: '确认恢复备份',
-    html: `<p>${escLine(`备份文件：${file.name}`)}${encrypted ? ' <span class="badge">已加密</span>' : ''}</p><p>${escLine(`备份时间：${meta.created_at || '未知'}\n由账号：${meta.created_by || '未知'} 导出`)}</p><p>${escLine(`文件内容：\n${lines}`)}</p><p class="confirm-warning">${escLine(head)}</p><p>确定继续吗？</p>`,
-    confirmText: '继续恢复',
-    danger: mode === 'replace',
+  const summary = `<p>${escLine(`备份文件：${file.name}`)}${encrypted ? ' <span class="badge">已加密</span>' : ''}</p><p>${escLine(`备份时间：${meta.created_at || '未知'}\n由账号：${meta.created_by || '未知'} 导出`)}</p><p>${escLine(`文件内容：\n${lines}`)}</p><p class="confirm-warning">${escLine(head)}</p>`;
+  if (mode !== 'replace') {
+    return await confirmDialog({ title: '确认合并恢复', html: `${summary}<p>确定继续吗？</p>`, confirmText: '继续合并恢复' });
+  }
+  return await askRestorePhrase(summary, phrase);
+}
+
+// askRestorePhrase is the second guard for the destructive replace mode.
+function askRestorePhrase(summary, phrase) {
+  return new Promise(resolve => {
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-backdrop confirm-backdrop';
+    wrap.innerHTML = `<section class="modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="replaceTitle">
+      <h2 id="replaceTitle">确认覆盖恢复</h2>
+      <div class="confirm-message">${summary}</div>
+      <label class="confirm-phrase">请输入确认词“<strong>${esc(phrase)}</strong>”以继续
+        <input name="confirm_phrase" autocomplete="off" placeholder="${esc(phrase)}">
+      </label>
+      <div class="actions confirm-actions">
+        <button type="button" class="secondary confirm-cancel">取消</button>
+        <button type="button" class="danger confirm-ok" disabled>确认清空并恢复</button>
+      </div>
+    </section>`;
+    let done = false;
+    const finish = value => { if (done) return; done = true; wrap.remove(); resolve(value); };
+    wrap._onClose = () => finish(null);
+    document.body.append(wrap);
+    const input = wrap.querySelector('input');
+    const okBtn = wrap.querySelector('.confirm-ok');
+    input.oninput = () => { okBtn.disabled = input.value.trim() !== phrase; };
+    wrap.querySelector('.confirm-cancel').onclick = () => finish(null);
+    okBtn.onclick = () => { if (input.value.trim() === phrase) finish(phrase); };
+    wrap.addEventListener('mousedown', e => { if (e.target === wrap) finish(null); });
+    setTimeout(() => input.focus(), 0);
   });
 }
 
@@ -260,6 +289,7 @@ const BACKUP_LABELS = {
   projects: '项目',
   devices: '设备',
   device_maintenance_costs: '设备维保金额',
+  renewal_followups: '续保跟进记录',
   strategies: '通知策略',
   device_strategies: '设备与策略关联',
   push_templates: '推送模板',
@@ -267,11 +297,12 @@ const BACKUP_LABELS = {
 };
 
 // runRestore uploads the file and reports what came back.
-async function runRestore(file, mode, onRestored, password = '') {
+async function runRestore(file, mode, onRestored, password = '', confirm = '') {
   const body = new FormData();
   body.append('file', file);
   body.append('mode', mode);
   if (password) body.append('password', password);
+  if (confirm) body.append('confirm', confirm);
   const button = document.querySelector('#dataImport');
   const label = button ? button.textContent : '';
   if (button) {
