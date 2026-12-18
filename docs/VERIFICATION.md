@@ -406,5 +406,6 @@ make release VERSION=vtest-r2 && (cd dist && sha256sum -c SHA256SUMS)
 ### 已知事项与验证边界
 
 - 本地环境无 Node/npm 且网络受限，Playwright 用例已编写并接入 CI，但**本地未执行真实浏览器运行**；CI 作业使用隔离临时数据库、空令牌与关闭补发窗口，不会触发真实推送。浏览器回归的真实执行结果以首次 CI 运行为准。
-- 当前环境无可用 GitHub PAT 且无法访问 github.com，本轮提交仅保存在本地 Git，尚未推送到远程 `main`；`govulncheck` 在 CI 使用 `@latest`，本地验证使用 v1.11.0。
+- 本轮提交 `ca44742` 已于 2026-12-18 通过用户提供的个人访问令牌与代理 `192.168.249.1:7897` 推送到 `origin/main`（`9c5306e..ca44742`）；令牌仅通过临时环境变量/命令内凭证助手使用，未写入 remote、Git 配置或仓库文件。`govulncheck` 在 CI 使用 `@latest`，本地验证使用 v1.11.0。
+- 生产部署：重启前已备份数据库/配置/主密钥至 `/tmp/opencode/prod-pre-r2/`；新进程 PID `236238`，启动时自动应用 `013_renewal_followups.sql` 并生成迁移前快照 `maintenance.db.pre-migrate-20261218-105000.bak`；`/api/health` 为绿色，`/api/dashboard` 返回 8 台设备/4 条关注/12 个月/3 盏灯，分页设备接口与拆分静态资源均正常，令牌解密正常，outbox 仍为 2 条历史 `sent`、无待发送记录，未触发真实推送。
 - 本机 `go 1.26.12` 通过 `GOTOOLCHAIN=go1.26.12` 运行，`YAML` 配置与黑盒脚本均基于临时目录与临时数据库；上述验证为集成、静态契约与隔离黑盒级别，不构成形式化证明。
